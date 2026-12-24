@@ -7,6 +7,7 @@ the curses terminal (the scripted Screen).  Every case writes its own
 XDG_CONFIG_HOME after Fixture.setUp, so it wins over the FR 23 pin.  Expected
 strings are spelled out here, never read from gmap.sidebar.
 """
+import importlib.metadata
 import json
 import os
 import sys
@@ -36,11 +37,16 @@ ENTER = 10
 WIDTH = 58  # The sidebar width; every Keys overlay line is at most WIDTH - 1.
 
 # Today's literals (FR 14/22): the bare presets and no [keys] table show these.
-HELP = "Enter open n New c Claude x Codex s Spectre ? Keys q Quit"
-HARNESS_HELP = "c Claude  x Codex  s Spectre  Esc Back  q Quit"
+HELP = ["Enter Select n Open v Details ? Keys q Quit", "c Claude x Codex s Spectre"]
+HARNESS_HELP = "c Claude  x Codex  s Spectre  v Details  Esc Back  q Quit"
 PLACEHOLDER = "No managed terminal here. Sidebar: c Claude, x Codex, s Spectre"
 KEYS = [
-    "Keys (? or Esc closes)",
+    # AC7 (Amendment 1): the panel's first line ends with the running
+    # version.  These tests substitute no running build, so it is this
+    # checkout's setuptools-scm version, independent of gmap.sidebar;
+    # without one (the hand-built sidebar) the line is "Keys (? or Esc closes)".
+    (f"Keys (? or Esc closes) · gmap {importlib.metadata.version('galaxy-map')}"
+     [: WIDTH - 1]),
     "j/k, arrows, click  select work",
     "Enter               focus its terminal",
     "Ctrl-b ; or click   back to this sidebar",
@@ -50,16 +56,20 @@ KEYS = [
     "w                   Warmup: ON",
     "n                   pick topic and work to start",
     "r                   refresh",
-    "a                   show active / all",
+    "a                   active / show / open",
     "h                   hide work unless Alive",
+    "v                   read the bead; q closes",
+    "/                   search id/title; Esc clears",
+    "→ / ←               show / hide children",
     "Ctrl-d              close selected session",
     "q                   quit sidebar; work runs",
     "",
-    "Icons  ▶ Running  □ Idle  ! Question  ■ Exited",
-    "       · Not started  ? Unknown",
+    "Icons ▶ Running  □ Idle  ! Question  ✋ Blocked  ■ Exited",
+    "       ⧗ Waiting  · Not started  ? Unknown",
     "       ○ open  ◐ in_progress  ● blocked",
     "       ‖ deferred  ✓ closed  ▪ pinned",
     "       ◇ hooked  - any other status",
+    "       ⚑ P0 (red)  ⚑ P1 (yellow; ⚐ without color)",
 ]
 BAD_WARNING = "harness: bad: command is required"
 CLASH = ('keys: quit = "c" takes harness claude\'s key; claude skipped. '
@@ -150,7 +160,7 @@ class SidebarRegistry(Fixture):
         self.cli("start", "work-a", "--harness", "claude")
         bar = self.bar()
         frames = self.press(bar, "?", "q")
-        self.assertEqual(frames[0][-1], HELP)
+        self.assertEqual(frames[0][-2:], HELP)
         self.assertIn("c / x / s           start Claude / Codex / Spectre", self.overlay(frames[1]))
         picker = self.press(bar, "n", ENTER, ENTER, ESC, ESC, ESC, "q")
         self.assertEqual(picker[3][-1], HARNESS_HELP)
@@ -161,10 +171,10 @@ class SidebarRegistry(Fixture):
         self.cli("start", "work-a", "--harness", "claude")
         bar = self.bar()
         frames = self.press(bar, "?", "q")
-        self.assertEqual(frames[0][-1], "Enter open n New c Claude x Codex d Devin ? Keys q Quit")
+        self.assertEqual(frames[0][-2:], ["Enter Select n Open v Details ? Keys q Quit", "c Claude x Codex d Devin"])
         self.assertIn("c / x / d           start Claude / Codex / Devin", self.overlay(frames[1]))
         picker = self.press(bar, "n", ENTER, ENTER, ESC, ESC, ESC, "q")
-        self.assertEqual(picker[3][-1], "c Claude  x Codex  d Devin  Esc Back  q Quit")
+        self.assertEqual(picker[3][-1], "c Claude  x Codex  d Devin  v Details  Esc Back  q Quit")
         self.assertEqual(self.placeholder_of(bar),
                          "No managed terminal here. Sidebar: c Claude, x Codex, d Devin")
         self.assertNotIn("Spectre", "\n".join(line for frame in frames + picker for line in frame))
@@ -178,9 +188,9 @@ class SidebarRegistry(Fixture):
         self.config("")
         bar = self.bar()
         frames = self.press(bar, "n", ENTER, ENTER, ESC, ESC, ESC, "q")
-        self.assertEqual(frames[0][-1], "Enter open n New ? Keys q Quit")
+        self.assertEqual(frames[0][-1], "Enter Select n Open v Details ? Keys q Quit")
         self.assertEqual(frames[3][2], self.no_harnesses())
-        self.assertEqual(frames[3][-1], "Esc Back  q Quit")
+        self.assertEqual(frames[3][-1], "v Details  Esc Back  q Quit")
         self.assertEqual(self.placeholder_of(bar), self.no_harnesses())
         self.press(bar, "c", "x", "s", "q")
         self.assertEqual(self.launches, [])
@@ -214,7 +224,7 @@ class SidebarRegistry(Fixture):
     def test_overflowing_keys_line_lists_one_harness_per_line(self):  # AC6-r6
         self.config(PRESETS + DEVIN + GEMINI)
         bar = self.bar()
-        frames = self.press(bar, "?", "q")
+        frames = self.press(bar, "?", "q", height=34)
         overlay = self.overlay(frames[1])
         self.assertEqual(overlay, KEYS[:6] + [
             "c                   start Claude",
@@ -225,9 +235,9 @@ class SidebarRegistry(Fixture):
         ] + KEYS[7:])
         self.assertTrue(all(len(line) <= WIDTH - 1 for line in overlay), overlay)
         # The footer is cut at the sidebar width, as any long line is; the line itself is whole.
-        help = "Enter open n New c Claude x Codex s Spectre d Devin g Gemini ? Keys q Quit"
+        help = ["Enter Select n Open v Details ? Keys q Quit", "c Claude x Codex s Spectre d Devin g Gemini"]
         self.assertEqual(bar.help, help)
-        self.assertEqual(frames[0][-1], help[:WIDTH])
+        self.assertEqual(frames[0][-2:], help)
 
     # AC7 -----------------------------------------------------------------
     def test_registry_warning_is_the_status_at_startup_and_after_refresh(self):  # AC7-r1
@@ -236,7 +246,7 @@ class SidebarRegistry(Fixture):
             with self.subTest(background=runner is not None):
                 bar = sidebar.Sidebar(self.root, self.viewer, runner)
                 frames = self.press(bar, "a", "r", "q")
-                self.assertEqual([frame[-3] for frame in frames],
+                self.assertEqual([frame[-4] for frame in frames],
                                  [BAD_WARNING, BAD_WARNING, BAD_WARNING])
                 self.assertEqual(bar.message, BAD_WARNING)
 
@@ -246,9 +256,9 @@ class SidebarRegistry(Fixture):
         self.assertEqual(self.launches, [])
         self.config(PRESETS + DEVIN)
         frames = self.press(bar, "r", "d", "q")
-        help = "Enter open n New c Claude x Codex s Spectre d Devin ? Keys q Quit"
+        help = ["Enter Select n Open v Details ? Keys q Quit", "c Claude x Codex s Spectre d Devin"]
         self.assertEqual(bar.help, help)
-        self.assertEqual(frames[1][-1], help[:WIDTH])  # Cut at the sidebar width.
+        self.assertEqual(frames[1][-2:], help)
         self.assertEqual(self.launches, [("work-b", "devin", None)])
         self.assertEqual(self.harness("work-b"), "devin")
 
@@ -258,12 +268,12 @@ class SidebarRegistry(Fixture):
                 self.config(PRESETS + DEVIN + BAD)
                 bar = sidebar.Sidebar(self.root, self.viewer, runner)
                 frames = self.press(bar, "a", "q")
-                self.assertEqual([frame[-3] for frame in frames], [BAD_WARNING, BAD_WARNING])
+                self.assertEqual([frame[-4] for frame in frames], [BAD_WARNING, BAD_WARNING])
                 self.select(bar, "work-b")
                 self.config(PRESETS)
                 frames = self.press(bar, "r", "d", "q")
                 self.assertEqual([frame[-3] for frame in frames[1:]], ["", ""])
-                self.assertEqual(frames[1][-1], HELP)
+                self.assertEqual(frames[1][-2:], HELP)
                 self.assertEqual(self.launches, [])
                 self.assertIsNone(sessions.inspect(self.root, "work-b"))
                 self.assertEqual(bar.message, "")
@@ -286,14 +296,14 @@ class SidebarRegistry(Fixture):
         bar = self.bar(quit="Q")
         frames = self.press(bar, "q", "Q")
         self.assertEqual(len(frames), 2)  # q did not quit; Q did.
-        self.assertEqual(frames[0][-1], "Enter open n New c Claude x Codex s Spectre ? Keys Q Quit")
+        self.assertEqual(frames[0][-2:], ["Enter Select n Open v Details ? Keys Q Quit", "c Claude x Codex s Spectre"])
         frames = self.press(bar, "n", "q", ESC, "Q")
         self.assertEqual(len(frames), 4)
         self.assertTrue(frames[2][0].startswith("New: topic"), frames[2][0])  # q stayed in the picker.
         self.assertEqual(frames[2][-1], "j/k, arrows move  Enter Choose  Esc Cancel  Q Quit")
         frames = self.press(bar, "n", ENTER, ENTER, "q", "Q")
         self.assertEqual(len(frames), 5)
-        self.assertEqual(frames[4][-1], "c Claude  x Codex  s Spectre  Esc Back  Q Quit")
+        self.assertEqual(frames[4][-1], "c Claude  x Codex  s Spectre  v Details  Esc Back  Q Quit")
         bar.picker = None
         frames = self.press(bar, "?", "Q")
         self.assertIn("Q                   quit sidebar; work runs", self.overlay(frames[1]))
@@ -305,12 +315,22 @@ class SidebarRegistry(Fixture):
             with self.subTest(background=runner is not None):
                 bar = sidebar.Sidebar(self.root, self.viewer, runner)
                 frames = self.press(bar, "a", "r", "c")
-                self.assertEqual([frame[-3] for frame in frames], [CLASH, CLASH, CLASH])
-                self.assertEqual(frames[2][-1], "Enter open n New x Codex s Spectre ? Keys c Quit")
+                self.assertEqual([frame[-4] for frame in frames], [CLASH, CLASH, CLASH])
+                self.assertEqual(frames[2][-2:], ["Enter Select n Open v Details ? Keys c Quit", "x Codex s Spectre"])
                 self.assertEqual(bar.message, CLASH)
 
     def test_no_keys_table_keeps_todays_help_and_overlay(self):  # AC12-r4
         bar = self.bar()
         frames = self.press(bar, "?", "q")
-        self.assertEqual(frames[0][-1], HELP)
+        self.assertEqual(frames[0][-2:], HELP)
         self.assertEqual(self.overlay(frames[1]), KEYS)
+
+    def test_sidebar_without_a_recorded_version_shows_todays_first_line(self):
+        """AC7-r4 (Amendment 1): a hand-built sidebar with no recorded
+        running build shows today's panel exactly; the version line belongs
+        to the recorded build alone."""
+        bar = self.bar()
+        bar.update_start = None
+        frames = self.press(bar, "r", "?", "q")  # r rebuilds the panel without a version.
+        self.assertEqual(self.overlay(frames[2]),
+                         ["Keys (? or Esc closes)", *KEYS[1:]])

@@ -201,8 +201,37 @@ class HideRowJourneys(Fixture):
             sessions.tmux("send-keys", "-t", work["pane"], "quit", "Enter")
             self.until(lambda: sessions.inspect(self.root, self.target)["state"] == "Exited",
                        "native exits with pane retained")
+            self.wait_dead_render(work["pane"])
             work = sessions.inspect(self.root, self.target)
         return work
+
+    def wait_dead_render(self, pane):
+        """gmap-145: wait out tmux's two-pass dead-pane teardown before snapshotting.
+
+        tmux tears a remain-on-exit pane down in two passes (server-fn.c,
+        verified on 3.3a and 3.5a): the pty-EOF callback already closes the
+        fd, so list-panes reports pane_dead=1, but that pass early-returns
+        without drawing the "Pane is dead" banner whenever the child's
+        SIGCHLD has not been processed yet; the SIGCHLD pass then rewrites
+        the grid one linefeed plus the banner later. Under CPU contention
+        the passes land blocks apart, so a pane can observe as Exited (that
+        is exactly what sessions.inspect keys on) while its capture still
+        changes underneath the snapshot. Wait until the pinned default
+        banner (the fixtures start tmux with -f /dev/null) is rendered and
+        two consecutive captures agree; the sleep lives inside this retry
+        loop and the whole wait stays bounded by until()'s timeout."""
+        last = object()
+
+        def settled():
+            nonlocal last
+            current = sessions.tmux("capture-pane", "-p", "-S", "-", "-t", pane)
+            stable = current == last and "Pane is dead" in current
+            last = current
+            if not stable:
+                time.sleep(.05)
+            return stable
+
+        self.until(settled, "dead pane banner rendered and capture settles")
 
     def native_snapshot(self):
         # Stable identity/state fields for owned and unrelated sessions; exclude frontend.
@@ -239,7 +268,7 @@ class HideRowJourneys(Fixture):
         self.assertTrue(any(self.title in line and "■" in line for line in text.splitlines()))
         before = self.native_snapshot()
         os.write(fd, b"h")
-        self.view(("No active work. a shows all",), (self.title,))
+        self.view(("No active work. a: show / open",), (self.title,))
         expected = copy.deepcopy(original)
         expected["records"][0]["labels"].remove("gmap:show")
         self.until(lambda: self.durable() == expected, "hide write durable")
@@ -247,9 +276,9 @@ class HideRowJourneys(Fixture):
         self.assertEqual(self.writes(), [self.write("--remove-label")])
         self.assert_preserved(before)
         os.write(fd, b"a")
-        self.view(("Current B",), (self.title,), mode="all")
-        os.write(fd, b"a")
-        self.view(("No active work. a shows all",), (self.title,))
+        self.view(("Current B",), (self.title,), mode="show")
+        os.write(fd, b"aa")  # all -> open -> active
+        self.view(("No active work. a: show / open",), (self.title,))
         os.write(fd, b"n")
         self.frame("New: topic")
         os.write(fd, b"\r")

@@ -10,7 +10,7 @@ from pathlib import Path
 import tempfile
 from unittest import TestCase
 from unittest.mock import patch
-from gmap import mapping, sessions, sidebar
+from gmap import harnesses, mapping, sessions, sidebar
 
 GRAY, GREEN, YELLOW, RED, CYAN = 8, curses.COLOR_GREEN, curses.COLOR_YELLOW, curses.COLOR_RED, curses.COLOR_CYAN
 DEFAULT = -1
@@ -239,7 +239,7 @@ class WorkList(TestCase):
         for row in rows.values():
             self.assertLess(row["bead"], row["id_x"])
             self.assertLess(row["id_x"] + len(row["id"]), row["title"])
-        drawn = [y for y in range(1, len(frame)) if line(frame, y).strip() and "Quit" not in line(frame, y)]
+        drawn = [y for y in range(1, len(frame) - 2) if line(frame, y).strip()]  # The footer is 2 lines.
         self.assertEqual(sorted(drawn), sorted(find(frame, t) for t in titles),
                          "only record rows may appear: no folder heading rows")
         self.assertEqual(len(drawn), len(records))
@@ -287,14 +287,15 @@ class WorkList(TestCase):
     def test_topic_column_pads_truncates_and_marks_unfiled(self):
         frames = self.render(self.mixed_rows())
         frame = frames[0]
-        expected = {"Strip slug title": "gmap      ", "Manifest prefix": "Llama Rou…",
-                    "Topic label keeps": "notes     ", "No folder at all": "unfiled   ",
-                    "Exact ten": "TenLetters", "Eleven cells": "ElevenCha…"}
+        # The first two cells hold the priority flag; the topic gets eight.
+        expected = {"Strip slug title": "  gmap    ", "Manifest prefix": "  Llama R…",
+                    "Topic label keeps": "  notes   ", "No folder at all": "  unfiled ",
+                    "Exact ten": "  TenLett…", "Eleven cells": "  ElevenC…"}
         for title, topic in expected.items():
             with self.subTest(title=title):
                 self.assertEqual(self.parse(frame, find(frame, title))["topic"], topic)
                 plain, y = self.plain(frames, title)
-                self.assertEqual({fg for fg, _, _ in self.colours(plain, y, 0, 10)}, {GRAY})
+                self.assertEqual({fg for fg, _, _ in self.colours(plain, y, 2, 10)}, {GRAY})
 
     # R3
     def test_each_session_state_and_bead_status_renders_glyph_and_colour(self):
@@ -432,14 +433,15 @@ class WorkList(TestCase):
 
     def test_footer_and_keys_panel_shortcuts_are_green_labels_default(self):
         frames = self.render(self.mixed_rows(), keys=("?", "q"))
-        footers = [("work", frames[0], (("Enter", "open"), ("n", "New"), ("c", "Claude"), ("x", "Codex"),
-                                        ("s", "Spectre"), ("?", "Keys"), ("q", "Quit"))),
+        footers = [("work", frames[0], (("Enter", "Select"), ("n", "Open"), ("v", "Details"),
+                                        ("?", "Keys"), ("q", "Quit"))),
+                   ("work harnesses", frames[0], (("c", "Claude"), ("x", "Codex"), ("s", "Spectre"))),
                    ("topic picker", self.render(self.mixed_rows(), keys=("n", "q"))[1],
                     (("Enter", "Choose"), ("Esc", "Cancel"), ("q", "Quit"))),
                    ("agent chooser", self.render(self.mixed_rows(), keys=("s", "q"))[1],
                     (("Enter", "Launch"), ("Esc", "Back"), ("q", "Quit")))]
         for name, footer, pairs in footers:
-            y = find(footer, "Quit")
+            y = len(footer) - 1 if name == "work harnesses" else find(footer, "Quit")
             for key, label in pairs:
                 with self.subTest(footer=name, key=key):
                     self.key_and_label(footer, y, key, label)
@@ -538,6 +540,14 @@ class WorkList(TestCase):
                         self.sort_row("new", "open", state, "2026-10-09T00:00:00Z",
                                       activity=activity)]
                 self.assertEqual(self.order(rows), ["pin", "new"])
+
+    # DRY-1: sidebar's pinned check follows harnesses.DISPATCH_SLOT_LABEL.
+    def test_pinned_check_follows_dispatch_slot_label_constant(self):
+        with patch.object(harnesses, "DISPATCH_SLOT_LABEL", "sentinel-label"):
+            rows = [self.sort_row("plain", "open", sessions.NOT_STARTED, "2026-10-09T00:00:00Z"),
+                    self.sort_row("sentinel", "open", sessions.NOT_STARTED, "2026-10-01T00:00:00Z",
+                                  labels=["sentinel-label"])]
+            self.assertEqual(self.order(rows), ["sentinel", "plain"])
 
     # K1-r3: no pinned row leaves its live tier.
     def test_pinned_row_stays_inside_its_live_tier(self):

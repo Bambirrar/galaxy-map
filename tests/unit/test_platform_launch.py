@@ -95,7 +95,7 @@ class PlatformLaunch(Fixture):
         return sessions.tmux("show-options", scope, "-t", pane, "-v", key)
 
     # AC1 -----------------------------------------------------------------
-    def test_darwin_launch_tags_session_and_respawns_through_env(self):  # AC1-r1
+    def test_darwin_launch_starts_harness_in_tagged_new_session(self):  # AC20-r1 (was AC1-r1)
         self.assertIsNone(shutil.which("systemd-run"))
         session = self.start(warmup=False)
         self.wait_output(session, "NATIVE")
@@ -104,26 +104,37 @@ class PlatformLaunch(Fixture):
         pane = session["pane"]
         self.assertEqual([row[0] for row in self.panes_for(name)], [pane])
         cwd = str(self.root / "a")
+        tmux_calls = [argv for argv in self.argv if Path(argv[0]).name == "tmux"]
+        # Exactly one new-session; no tmux call respawns a pane.
+        reserves = [i for i, argv in enumerate(tmux_calls) if "new-session" in argv]
+        self.assertEqual(len(reserves), 1, tmux_calls)
+        self.assertEqual([argv for argv in tmux_calls if "respawn-pane" in argv], [])
+        argv = tmux_calls[reserves[0]]
+        # Its command is the wrapped harness (no arguments without warmup).
+        command = argv[:argv.index(";")] if ";" in argv else argv
+        wrapped = ["/usr/bin/env", "GMAP_SESSION=" + name, str(self.bin / "claude")]
+        self.assertIn("/usr/bin/env", command, argv)
+        at = command.index("/usr/bin/env")
+        self.assertEqual(command[at:], wrapped, argv)
+        # The same invocation sets the five ownership tags and remain-on-exit.
+        tags = {"@gmap-root": json.dumps(str(self.root)), "@gmap-work": json.dumps("work-a"),
+                "@gmap-harness": "claude", "@gmap-workspace": json.dumps(cwd),
+                "@gmap-ready": "unknown"}
+        for key, value in tags.items():
+            self.assertIn(key, argv, argv)
+            self.assertEqual(argv[argv.index(key) + 1], value, key)
+        self.assertIn("remain-on-exit", argv, argv)
+        self.assertEqual(argv[argv.index("remain-on-exit") + 1], "on")
+        # Then the ready mark, after the reservation.
+        ready = [i for i, a in enumerate(tmux_calls) if "@gmap-ready" in a and "yes" in a]
+        self.assertTrue(ready, tmux_calls)
+        self.assertGreater(min(ready), reserves[0])
         self.assertEqual(self.option("-p", pane, "@gmap-root"), json.dumps(str(self.root)))
         self.assertEqual(self.option("-p", pane, "@gmap-work"), json.dumps("work-a"))
         self.assertEqual(self.option("-p", pane, "@gmap-harness"), "claude")
         self.assertEqual(self.option("-p", pane, "@gmap-workspace"), json.dumps(cwd))
         self.assertEqual(self.option("-p", pane, "@gmap-ready"), "yes")
         self.assertEqual(self.option("-w", pane, "remain-on-exit"), "on")
-        respawns = [argv for argv in self.argv if "respawn-pane" in argv]
-        self.assertEqual(len(respawns), 1)
-        argv = respawns[0]
-        self.assertEqual(argv[argv.index("respawn-pane"):], [
-            "respawn-pane", "-k", "-t", pane, "-c", cwd,
-            "/usr/bin/env", "GMAP_SESSION=" + name, str(self.bin / "claude"),
-        ])
-        # Reserve, tag, respawn, then mark ready: the Linux ordering.
-        tmux_calls = [argv for argv in self.argv if Path(argv[0]).name == "tmux"]
-        steps = [next(i for i, a in enumerate(tmux_calls) if marker in a)
-                 for marker in ("new-session", "@gmap-root", "remain-on-exit", "respawn-pane")]
-        ready = next(i for i, a in enumerate(tmux_calls) if "@gmap-ready" in a and "yes" in a)
-        self.assertEqual(steps, sorted(steps))
-        self.assertGreater(ready, steps[-1])
 
     def test_darwin_launch_runs_no_systemd_and_marks_harness_env(self):  # AC1-r2
         self.wait_output(self.start(), "NATIVE")
@@ -164,6 +175,30 @@ class PlatformLaunch(Fixture):
         self.assertEqual(self.panes_for(self.name()), [])
         self.assertEqual(bar.message, "Closed session for work-a")
         self.assertIsNone(sessions.inspect(self.root, "work-a"))
+
+    # gmap-153 --------------------------------------------------------------
+    def test_reservation_reads_owned_at_every_tmux_step(self):
+        """A concurrent unlocked reader (inspect) must never observe the
+        reserved session with missing or partial ownership tags: the session
+        and every tag go in one tmux call.  The probe runs the real inspect
+        after every tmux call launch makes; inspect's own list-panes read
+        goes through subprocess.run, not sessions.tmux, so it cannot
+        re-enter the probe."""
+        errors = []
+        real = sessions.tmux
+
+        def probe(*args, **kwargs):
+            result = real(*args, **kwargs)
+            try:
+                sessions.inspect(self.root, "work-a")
+            except ValueError as exc:
+                errors.append(str(exc))
+            return result
+
+        with patch.object(sessions, "tmux", probe):
+            session = self.start(warmup=False)
+        self.assertIsNotNone(session)
+        self.assertEqual(errors, [])
 
     # AC2 -----------------------------------------------------------------
     def test_unsupported_platform_fails_before_any_tmux_session(self):  # AC2-r2

@@ -30,15 +30,19 @@ BASE_KEYS = ["Keys (? or Esc closes)",
              "w                   Warmup: ON",
              "n                   pick topic and work to start",
              "r                   refresh",
-             "a                   show active / all",
+             "a                   active / show / open",
              "h                   hide work unless Alive",
+             "v                   read the bead; q closes",
+             "/                   search id/title; Esc clears",
+             "→ / ←               show / hide children",
              "q                   quit sidebar; work runs",
              "",
-             "Icons  ▶ Running  □ Idle  ! Question  ■ Exited",
-             "       · Not started  ? Unknown",
+             "Icons ▶ Running  □ Idle  ! Question  ✋ Blocked  ■ Exited",
+             "       ⧗ Waiting  · Not started  ? Unknown",
              "       ○ open  ◐ in_progress  ● blocked",
              "       ‖ deferred  ✓ closed  ▪ pinned",
-             "       ◇ hooked  - any other status"]
+             "       ◇ hooked  - any other status",
+             "       ⚑ P0 (red)  ⚑ P1 (yellow; ⚐ without color)"]
 CTRL_D_LINE = re.compile(r"^Ctrl[-+ ]?[dD]\s{2,}close selected session$")
 CLOSED = re.compile(r"(?i)\b(clos(e|ed|ing)|kill(ed)?|ended|stopped)\b")
 NOT_FOUND = re.compile(r"(?i)(not found|no longer|gone|missing|disappeared|no (such|managed )?"
@@ -193,7 +197,7 @@ class CloseSession(Fixture):
                 # Back to normal browsing: prompt gone and a following y does nothing.
                 self.assertNotIn("Close session for", tail(frames[2]))
                 self.assertNotIn("Close session for", tail(frames[3]))
-                self.assertEqual(frames[2][-1], sidebar.HELP)
+                self.assertEqual(frames[2][-2:], sidebar.HELP)
                 self.assertEqual(self.kills(), [])
                 self.assertEqual(self.session_ids(), before)
                 self.assertEqual(sessions.inspect(self.root, "work-a")["name"], native["name"])

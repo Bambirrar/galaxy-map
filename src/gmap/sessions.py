@@ -122,11 +122,13 @@ def native_command(harness, record, agent=None, brief=None):
 QUIET = False
 
 
-def briefing(harness, record, warn=None, prompt=None):
+def briefing(harness, record, warn=None, prompt=None, result=None):
   """FR 28-30, 32: (registry entry, rendered warmup briefing, paste_wait) for
   a fresh start of a harness that injects (`argv` or `paste`), else None.
   Render warnings go to `warn`, by default stderr; any failure building the
-  briefing gives None with one warning, so the launch proceeds bare.
+  briefing gives None with one warning, so the launch proceeds bare.  Launch
+  links FR 10 (gmap-130): a `result` list also takes the no-inject warning,
+  the one that rides the launch's result line rather than stderr.
 
   Launch links FR 10: with a `prompt`, the delivered text is the briefing,
   one blank line, then the prompt; when building the briefing fails (its
@@ -138,13 +140,18 @@ def briefing(harness, record, warn=None, prompt=None):
   if warn is None:
     def warn(warning):
       print(mapping.text(warning), file=sys.stderr)
+  def result_line(warning):  # FR 10, row 240: to `result` when given, else `warn`.
+    if result is not None:
+      result.append(warning)
+    else:
+      warn(warning)
   entry, settings = None, {"paste_wait": warmup.PASTE_WAIT}
   try:
     _, registry, _ = harnesses.load()
     entry = registry.get(harness)
     if entry is None or entry["inject"] not in ("argv", "paste"):
       if prompt is not None:
-        warn(f"launch: {harness} has no inject; prompt not delivered")
+        result_line(f"launch: {harness} has no inject; prompt not delivered")
       return None
     settings, warnings = warmup.load()
     brief, rendered = warmup.render(record, settings)
@@ -178,7 +185,13 @@ def paste_poll(session, text, harness, paste_wait, deadline, clients=0):
     if dead == "1" or int(attached or "0") > clients:
       return []
     screen = tmux("capture-pane", "-p", "-t", session)
-    if classify_activity(harness["name"], screen, {harness["name"]: harness}) != "running":
+    # gmap-80: a blocked dialog waits on a human, so the paste guard must not
+    # answer it — treat "blocked" like "running" (keep waiting for idle until
+    # the deadline) and never paste into it.
+    if (
+      classify_activity(harness["name"], screen, {harness["name"]: harness})
+      not in ("running", "blocked")
+    ):
       buffer = "gmap-warmup-" + session
       tmux("load-buffer", "-b", buffer, "-", input=text)
       tmux("paste-buffer", "-p", "-d", "-b", buffer, "-t", session)
@@ -231,7 +244,28 @@ def tmux(*args, input=None):
       timeout=10,
     ).stdout.strip()
   except (OSError, subprocess.SubprocessError) as exc:
+    # Amendment 4 (gmap-159): str(CalledProcessError) has no stderr, so a
+    # non-zero exit reports what tmux said when it said anything.
+    if isinstance(exc, subprocess.CalledProcessError) and (exc.stderr or "").strip():
+      raise ValueError(f"tmux: {exc.stderr.strip()}") from exc
     raise ValueError(f"tmux: {exc}") from exc
+
+
+def user_bus_env():
+  """The user-manager bus for systemd-run/systemctl --user, spelled out.  A
+  gmap started outside a login session (a system service, a web terminal, a
+  tmux server first started by one) lacks XDG_RUNTIME_DIR and
+  DBUS_SESSION_BUS_ADDRESS, and every --user call then fails with "Failed to
+  connect to user scope bus".  The pane also inherits the tmux server's
+  environment, not gmap's, so the launch passes these explicitly.  Values
+  already set win; the fallback is systemd's standard /run/user/<uid>, which
+  exists while the user is logged in or has lingering enabled."""
+  runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+  return {
+    "XDG_RUNTIME_DIR": runtime,
+    "DBUS_SESSION_BUS_ADDRESS": os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+    or f"unix:path={runtime}/bus",
+  }
 
 
 def systemctl(*args):
@@ -243,6 +277,7 @@ def systemctl(*args):
   try:
     return subprocess.run(
       ["systemctl", "--user", *args],
+      env={**os.environ, **user_bus_env()},
       capture_output=True,
       text=True,
       check=False,
@@ -265,15 +300,23 @@ def config_path():
 
 
 def scope_limits():
-  """Return (memory_max, memory_swap_max) from the config file, read fresh."""
+  """Return (memory_max, memory_swap_max) from the config file, read fresh.
+  FR 3/4: a missing file may default; a file that cannot be read or parsed,
+  or a non-table [scope], raises ValueError naming the path.  Only
+  FileNotFoundError defaults -- IsADirectoryError and PermissionError are
+  OSError subclasses that must fail loudly, so their catch comes first."""
   path = config_path()
   try:
     config = tomllib.loads(path.read_text())
-  except OSError:
+  except FileNotFoundError:
     return "6G", "0"
+  except OSError as exc:
+    raise ValueError(f"scope config: cannot read {path}") from exc
   except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
     raise ValueError(f"scope config: cannot parse {path}") from exc
   scope = config.get("scope", {})
+  if not isinstance(scope, dict):
+    raise ValueError(f"scope config: invalid [scope] in {path}")
   values = {}
   for key, default in (("memory_max", "6G"), ("memory_swap_max", "0")):
     value = scope.get(key, default)
@@ -540,6 +583,22 @@ def _session(pane, row, root, work_id):
   )
 
 
+def work_ids(root):
+  """The work IDs with an owned pane in this root, from the batched
+  list-panes read (a failed read reads as no sessions); internal identities
+  are left out."""
+  works = set()
+  for row in list_panes():
+    if len(row) == 11 and row[2] == json.dumps(str(root)):
+      try:
+        work = json.loads(row[3])
+      except ValueError:
+        continue
+      if isinstance(work, str) and work and work != "controller" and not work.startswith("\0"):
+        works.add(work)
+  return works
+
+
 def _matches(rows, root, work_id):
   """Owned rows for one work ID: the exact session name, or the (root, work) tags."""
   name = identity(root, work_id)
@@ -648,17 +707,118 @@ def _codex_waiting(text):
   return False
 
 
+# gmap-80: a dialog that waits on Diego classifies as "blocked".  Like the
+# "prompt" entries, each "blocked" entry is a compiled pattern (or callable)
+# matched over the WHOLE captured screen — gmap has no screen regions.  Every
+# rule is a compound gate (two or more independent dialog invariants from the
+# herdr detection manifests, claude.toml/codex.toml v2026.10.11.1), so prose
+# that merely quotes a phrase never classifies blocked: positive evidence only.
+# gmap-80: compound-gate dialogs that wait on Diego, distilled from the herdr
+# detection manifests (claude.toml / codex.toml, v2026.10.11.1).  Each check
+# requires two or more independent dialog invariants — a question/footer
+# phrase AND the option/navigation structure — so prose that merely quotes a
+# phrase never classifies blocked (positive evidence only).  Matched over the
+# whole captured screen (gmap has no screen regions), case-insensitive.
+_CLAUDE_BLOCKED_OPTION = re.compile(
+  r"(?im)^\s*❯?\s*\d?\.\s*(yes|no)\b"
+)
+_CLAUDE_BLOCKED_APPROVAL = re.compile(
+  r"(?is)do\s+you\s+want\s+to\s+proceed\?"
+)
+_CLAUDE_BLOCKED_BASH = re.compile(
+  r"(?is)bash\s+command|bash\(|contains expansion|tab to amend|ctrl\+e to explain"
+)
+_CLAUDE_BLOCKED_ESC = re.compile(
+  r"(?is)esc to cancel"
+)
+_CLAUDE_BLOCKED_CONFIRM = re.compile(
+  r"(?is)enter to (confirm|select)[\s\S]{0,400}?esc to cancel"
+)
+_CLAUDE_BLOCKED_MCP = re.compile(
+  r"(?is)mcp server\s+[\"“][^\"”]+[\"”]\s+requests your input"
+)
+_CLAUDE_BLOCKED_ACCEPT = re.compile(
+  r"(?im)^\s*❯?\s*(accept|decline)\b"
+)
+_CLAUDE_BLOCKED_WORKFLOW = re.compile(
+  r"(?is)run a dynamic workflow\?"
+)
+
+
+def _claude_blocked(text):
+  """gmap-80: True when the captured screen shows a Claude dialog that waits
+  on Diego.  Every branch requires two independent invariants."""
+  if _CLAUDE_BLOCKED_CONFIRM.search(text):
+    return True
+  if _CLAUDE_BLOCKED_MCP.search(text) and _CLAUDE_BLOCKED_ACCEPT.search(text):
+    return True
+  if _CLAUDE_BLOCKED_WORKFLOW.search(text) and _CLAUDE_BLOCKED_ACCEPT.search(text):
+    return True
+  if not _CLAUDE_BLOCKED_APPROVAL.search(text):
+    return False
+  return bool(_CLAUDE_BLOCKED_BASH.search(text)) or (
+    bool(_CLAUDE_BLOCKED_ESC.search(text)) and bool(_CLAUDE_BLOCKED_OPTION.search(text))
+  )
+
+
+_CODEX_BLOCKED_TRUST = re.compile(
+  r"(?is)do\s+you\s+trust\s+the\s+contents\s+of\s+this\s+directory\?"
+)
+_CODEX_BLOCKED_TRUST_OPT = re.compile(
+  r"(?im)^\s*❯?\s*(trust|continue)"
+)
+_CODEX_BLOCKED_CONTEXT = re.compile(
+  r"(?is)> you are in|folder access"
+)
+_CODEX_BLOCKED_TRUST_CONTINUE = re.compile(
+  r"(?is)trust and continue"
+)
+_CODEX_BLOCKED_ALLOW = re.compile(
+  r"(?is)allow command\?"
+)
+_CODEX_BLOCKED_YN = re.compile(
+  r"(?im)^\s*(yes \(y\)|no \(n\)|\[y/n\])"
+)
+_CODEX_BLOCKED_FOOTER = re.compile(
+  r"(?is)press enter to confirm or esc to cancel|enter to submit (answer|all)"
+)
+_CODEX_BLOCKED_DIR = re.compile(
+  r"(?is)in this directory"
+)
+
+
+def _codex_blocked(text):
+  """gmap-80: True when the captured screen shows a Codex dialog that waits
+  on Diego.  Every branch requires two independent invariants."""
+  if _CODEX_BLOCKED_TRUST.search(text):
+    return bool(_CODEX_BLOCKED_CONTEXT.search(text)) or bool(_CODEX_BLOCKED_TRUST_OPT.search(text))
+  if _CODEX_BLOCKED_CONTEXT.search(text) and _CODEX_BLOCKED_TRUST_CONTINUE.search(text):
+    return True
+  if _CODEX_BLOCKED_ALLOW.search(text) and _CODEX_BLOCKED_YN.search(text):
+    return True
+  if _CODEX_BLOCKED_FOOTER.search(text):
+    return bool(_CODEX_BLOCKED_ALLOW.search(text)) or bool(_CODEX_BLOCKED_YN.search(text)) or bool(_CODEX_BLOCKED_DIR.search(text))
+  return False
+
+
 # FR 27 (Increment 2): per-harness signatures, tuned against live panes.  Data,
 # not control flow.  "prompt" is the waiting-for-input signature: a compiled
 # pattern is searched over the whole screen and its bottom non-blank line; a
 # callable gets the whole screen and inspects its bottom lines (Claude and
 # Codex draw a footer under their prompt).  "question" (FR 29) matches the
 # input-prompt line; the last output block above it decides Question.
+# "blocked" (gmap-80) matches the whole screen for a dialog that waits on
+# Diego; it outranks prompt/busy/question classification.
 ACTIVITY_SIGNATURES = {
-  "claude": {"prompt": _claude_waiting, "question": re.compile("^(❯|│ >)")},
+  "claude": {
+    "prompt": _claude_waiting,
+    "question": re.compile("^(❯|│ >)"),
+    "blocked": _claude_blocked,
+  },
   "codex": {
     "prompt": _codex_waiting,
     "question": re.compile("^› Ask Codex to do anything"),
+    "blocked": _codex_blocked,
   },
   # Spectre waits at a bare ">" prompt ending the screen (live panes
   # 2026-10-18/19); \Z keeps a prompt scrolled above output from matching.
@@ -683,12 +843,44 @@ def _bottom_line(screen_text):
   return ""
 
 
+# The @gmap-activity values a hook may set; "waiting": the turn ended with only
+# shells or monitors in the background, so the session wakes by itself.
+HOOK_VALUES = ("running", "idle", "question", "waiting")
+# gmap-147: the hook values a Blocked dialog on the screen outranks.  A hook
+# never reports "blocked" — hook events miss an MCP elicitation or form
+# entirely — so one capture of a pane whose turn is in flight or awaiting an
+# answer checks for the dialog the hook could not name.  "idle" and "waiting"
+# keep the no-capture rule (FR 6): Claude draws no dialog while idle.
+HOOK_BLOCKED_CHECK = ("question", "running")
+
+
+def matches_blocked(harness, screen_text):
+  """gmap-80/gmap-147: whether the captured screen shows the harness's blocked
+  dialog.  A compiled pattern is searched, a callable is called; a harness
+  with no blocked signature, a blank capture and a signature that crashes on
+  this text are all the no-match default."""
+  blocked = ACTIVITY_SIGNATURES.get(harness, {}).get("blocked")
+  if blocked is None or not (screen_text or "").strip():
+    return False
+  try:
+    if callable(blocked):
+      return bool(blocked(screen_text))
+    return bool(blocked.search(screen_text))
+  except Exception:
+    return False  # A signature that crashes on this text is the no-match default.
+
+
 def classify_activity(harness, screen_text, registry=None):
   """FR 28-29/17-18: pure over the captured screen — "idle" when its bottom
   non-blank line matches the harness's waiting-for-input signature, "question"
   when that stopped screen's last output block is a short question, else
   "running".  A blank capture, an unmatched screen and an unknown harness all
   stay "running": detection only adds an Idle glyph on positive evidence.
+
+  gmap-80: a "blocked" match — an approval or choice dialog sitting over the
+  prompt box — is checked first and outranks busy text, Idle and Question: a
+  dialog over output still waits on Diego.  Without a blocked signature for
+  the harness, or on a blank capture, nothing changes.
 
   When `registry` (from `harnesses.load()`) is provided, the harness entry's
   `idle`, `busy` and `question` fields drive detection (FR 17-18).  The `busy`
@@ -706,6 +898,8 @@ def classify_activity(harness, screen_text, registry=None):
     signature = ACTIVITY_SIGNATURES.get(harness, {}).get("prompt")
     busy = None
     question_pat = None
+  if matches_blocked(harness, screen_text):
+    return "blocked"
   if not signature or not (screen_text or "").strip():
     return "running"
   if busy is not None:
@@ -748,9 +942,15 @@ def _asks_question(harness, screen_text, question_pattern=None):
   while index >= 0 and lines[index].strip():
     block.insert(0, lines[index].rstrip())
     index -= 1
+  return index >= 0 and question_block(block)
+
+
+def question_block(block):
+  """FR 29's precision-first test on one output block (its lines): at most
+  QUESTION_MAX_LINES lines and QUESTION_MAX_CHARS characters, no code, and the
+  last line ends in "?".  Shared by screen detection and the Stop hook."""
   return (
-    index >= 0
-    and 0 < len(block) <= QUESTION_MAX_LINES
+    0 < len(block) <= QUESTION_MAX_LINES
     and sum(len(line_text) for line_text in block) <= QUESTION_MAX_CHARS
     and not any(_CODE.search(line_text) for line_text in block)
     and block[-1].endswith("?")
@@ -770,6 +970,23 @@ def _enrich(session, registry=None):
   else:
     session["activity"] = classify_activity(session["harness"], screen, registry)
   return session
+
+
+def _hook_activity(session):
+  """gmap-147: the activity of a pane whose hook value is HOOK_BLOCKED_CHECK.
+  A hook never displays a session as less urgent than a Blocked dialog already
+  on its screen, so the reported value gets exactly one visible-screen capture
+  checked against the harness's blocked signature: a match shows "blocked",
+  anything else — no match, no signature for the harness, a failed capture —
+  keeps the reported value verbatim (never a guessed state; deliberately not
+  _enrich's capture-failure-to-Running default, which belongs to the unhooked
+  path).  The capture goes through the module namespace, so the substituted
+  gmap.sessions.visible_output seam holds here too."""
+  try:
+    screen = visible_output(session)
+  except Exception:
+    return session["hook"]
+  return "blocked" if matches_blocked(session["harness"], screen) else session["hook"]
 
 
 def _load_registry():
@@ -797,9 +1014,15 @@ def status(root, work_id):
   if session is None:
     return None, NOT_STARTED, ""
   if session["state"] == "Alive":
-    # FR 5: a valid hook value wins and the pane is not captured.
-    if session["hook"] in ("running", "idle", "question"):
-      session["activity"] = session["hook"]
+    # FR 5 (gmap-147): a valid hook value wins, except that a Blocked dialog on
+    # the screen outranks the "question"/"running" it reports; "idle" and
+    # "waiting" panes stay uncaptured.
+    if session["hook"] in HOOK_VALUES:
+      session["activity"] = (
+        _hook_activity(session)
+        if session["hook"] in HOOK_BLOCKED_CHECK
+        else session["hook"]
+      )
     else:
       _enrich(session, _load_registry())
   return session, session["state"], ""
@@ -824,8 +1047,10 @@ def status_all(root, work_ids):
   # FR 26: activity comes after the ownership pass, one visible-screen
   # capture per distinct Alive owned pane per run (a pane matched by several
   # work IDs is captured once and its verdict shared); non-Alive and
-  # foreign panes are never captured.  FR 5: a valid hook value replaces the
-  # capture for its pane.
+  # foreign panes are never captured.  FR 5 (gmap-147): a valid hook value
+  # replaces the classification for its pane, except that a Blocked dialog on
+  # the screen outranks a "question"/"running" hook value — that one pane gets
+  # exactly one capture for the check, and idle/waiting panes stay uncaptured.
   registry = _load_registry()
   verdicts = {}
   for view in results.values():
@@ -833,8 +1058,11 @@ def status_all(root, work_ids):
       pane = view[0]["pane"]
       if pane in verdicts:
         continue
-      if view[0]["hook"] in ("running", "idle", "question"):
-        verdicts[pane] = view[0]["activity"] = view[0]["hook"]
+      hook = view[0]["hook"]
+      if hook in HOOK_VALUES:
+        verdicts[pane] = view[0]["activity"] = (
+          _hook_activity(view[0]) if hook in HOOK_BLOCKED_CHECK else hook
+        )
       else:
         verdicts[pane] = _enrich(view[0], registry)["activity"]
   for view in results.values():
@@ -843,12 +1071,18 @@ def status_all(root, work_ids):
   return results
 
 
-def start(root, record, folder, harness, agent=None, warmup=True, prompt=None):
+UNCERTAIN_LAUNCH = "tmux: uncertain launch; inspect owned pane before retry"
+
+
+def start(root, record, folder, harness, agent=None, warmup=True, prompt=None,
+          fresh_only=False):
   with controller(root):
-    return launch(root, record, folder, harness, agent, warmup, prompt)
+    return launch(root, record, folder, harness, agent, warmup, prompt,
+                  fresh_only=fresh_only)
 
 
-def launch(root, record, folder, harness, agent=None, warmup=True, prompt=None):
+def launch(root, record, folder, harness, agent=None, warmup=True, prompt=None,
+           fresh_only=False):
   """Start or reuse the owned terminal; the caller holds controller(root).
   Only a fresh start with `warmup` on carries the briefing (FR 28), followed
   by a launch link's `prompt` when one is given (launch links FR 10,
@@ -856,12 +1090,22 @@ def launch(root, record, folder, harness, agent=None, warmup=True, prompt=None):
   "paste"` the returned session holds the pending paste under "paste":
   paste_briefing's keyword arguments (FR 30), which the caller runs once the
   controller lock is released.  With QUIET set, the briefing warnings ride
-  under "warnings" (FR 30, 32)."""
+  under "warnings" (FR 30, 32).  A prompt launch of a harness that does not
+  inject carries the no-inject warning under "launch_warning" (FR 10).
+
+  When *fresh_only* is True (the detached-launch path), an existing session
+  raises the FR 11 refusal instead of returning it, so a session that appeared
+  between the CLI's pre-lock check and the lock acquisition still fails."""
   argv = native_command(harness, record, agent)
   existing = inspect(root, record["id"])
   if existing:
     if existing["state"] == UNKNOWN:
-      raise ValueError("tmux: uncertain launch; inspect owned pane before retry")
+      raise ValueError(UNCERTAIN_LAUNCH)
+    if fresh_only:
+      raise ValueError(
+          f"{record['id']} already has a session ({existing['state']},"
+          f" {existing['harness']}); open with: gmap open {record['id']}"
+      )
     return existing
   if record["status"] == "closed":
     raise ValueError("launch: closed record")
@@ -875,8 +1119,9 @@ def launch(root, record, folder, harness, agent=None, warmup=True, prompt=None):
   if not native:
     raise ValueError("launch: native harness unavailable")
   warnings = []
+  launch_warnings = []  # FR 10 (gmap-130): the no-inject warning for "launch_warning".
   pending = briefing(harness, record, warnings.append if QUIET else None,
-                     prompt) if warmup else None
+                     prompt, launch_warnings) if warmup else None
   if pending and pending[1] and pending[0]["inject"] == "argv":
     argv = native_command(harness, record, agent, pending[1])
   name = identity(root, record["id"])
@@ -900,6 +1145,8 @@ def launch(root, record, folder, harness, agent=None, warmup=True, prompt=None):
     if not probe.returncode and probe.stdout.strip() in ("active", "failed"):
       stop_scope(unit)
     wrapper = [
+      "/usr/bin/env",
+      *(f"{key}={value}" for key, value in user_bus_env().items()),
       "systemd-run",
       "--user",
       "--scope",
@@ -914,6 +1161,10 @@ def launch(root, record, folder, harness, agent=None, warmup=True, prompt=None):
       "SR2_SCOPE_UNIT=" + unit,
     ]
   # Reserve before launching. Failure leaves evidence; never blindly retry.
+  # The session and its ownership tags go in one tmux invocation: a
+  # concurrent unlocked reader (inspect) can run between calls, and a
+  # session it sees without the tags reads as foreign (gmap-153).
+  reserved = "=" + name + ":"
   pane = tmux(
     "new-session",
     "-d",
@@ -924,28 +1175,27 @@ def launch(root, record, folder, harness, agent=None, warmup=True, prompt=None):
     "-P",
     "-F",
     "#{pane_id}",
-    "sleep",
-    "86400",
-  )
-  for key, value in dict(
-    root=json.dumps(str(root)),
-    work=json.dumps(record["id"]),
-    harness=harness,
-    workspace=json.dumps(str(cwd)),
-    ready="unknown",
-  ).items():
-    tmux("set-option", "-p", "-t", pane, "@gmap-" + key, value)
-  tmux("set-option", "-w", "-t", pane, "remain-on-exit", "on")
-  tmux(
-    "respawn-pane",
-    "-k",
-    "-t",
-    pane,
-    "-c",
-    str(cwd),
     *wrapper,
     native,
     *argv[1:],
+    *[
+      part
+      for key, value in dict(
+        root=json.dumps(str(root)),
+        work=json.dumps(record["id"]),
+        harness=harness,
+        workspace=json.dumps(str(cwd)),
+        ready="unknown",
+      ).items()
+      for part in (";", "set-option", "-p", "-t", reserved, "@gmap-" + key, value)
+    ],
+    ";",
+    "set-option",
+    "-w",
+    "-t",
+    reserved,
+    "remain-on-exit",
+    "on",
   )
   tmux("set-option", "-p", "-t", pane, "@gmap-ready", "yes")
   session = inspect(root, record["id"])
@@ -953,6 +1203,10 @@ def launch(root, record, folder, harness, agent=None, warmup=True, prompt=None):
     session["paste"] = dict(text=pending[1], harness=pending[0], paste_wait=pending[2])
   if session and warnings:
     session["warnings"] = warnings
+  if session and launch_warnings:
+    # FR 10 (gmap-130): the no-inject warning of a prompt-carrying launch,
+    # for the result line (never for the sidebar's briefing-warning status).
+    session["launch_warning"] = launch_warnings[0]
   return session
 
 

@@ -22,7 +22,7 @@ Do not treat zero discovered tests as a passing feature validation layer.
   tracker writes are adding gmap:show, removing gmap:show when hiding a row,
   and creating session records; never status,
   assignee, closure or other labels.
-- No automatic task turn, prompt answers, native permission changes or task closure.
+- No automatic task turn, prompt answers, native permission changes or task closure. The one permitted first input is the user-initiated launch briefing: on a fresh start the user launched, gmap may inject the warmup briefing (spec FR 29 argv, FR 30 paste + Enter) or a launch link's prompt; the `w` toggle or `--no-warmup` launches bare.
 - Preserve unrelated processes, tmux sessions, workspace files and native histories.
 - One controller per root and one managed terminal per root/work identity.
 - No deferred event daemon, notification store, plugin framework or recovery system.
@@ -47,3 +47,7 @@ must not be edited by feature C. G accepts direct builds independently.
 Assign any new shared helper/configuration owner in the feature task contract.
 All tmux tests use private sockets and deterministic process substitutes; clean
 up only those fixture servers. The real harness/SSH check needs no paid model turn.
+
+## Releases
+
+A push to `main` that changes `src/` or `pyproject.toml` tags the next patch version, creates its GitHub release and publishes it to PyPI (`.github/workflows/publish.yml`). Docs, tests and CI changes release nothing. The version comes from the Git tag through setuptools-scm, so never write a version into `pyproject.toml`. For a minor or major bump, create the release by hand (`gh release create v0.2.0 --target main --generate-notes`); the workflow publishes it.

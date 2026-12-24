@@ -12,6 +12,7 @@ work is pending the header spinner changes at least every 150 ms; absent when
 idle) and B9 reads part (after q during a read, no bd process started by the
 sidebar remains).  B2, B4, B10 and the tick timeout belong to the unit layer.
 """
+from tests.timing import TIMING_SCALE  # noqa: E402
 import fcntl
 import json
 import os
@@ -32,8 +33,8 @@ from tests.fixtures import Fixture
 from gmap import sessions
 
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"  # FR 23
-REDRAW = 0.200  # B1 bound, seconds
-SPIN = 0.150  # B11 bound, seconds
+REDRAW = 0.200 * TIMING_SCALE  # B1 bound, seconds
+SPIN = 0.150 * TIMING_SCALE  # B11 bound, seconds
 READ = 3  # The spec's slow substitute read, seconds
 
 TRACKER = r'''import json, os, pathlib, sys, time
@@ -49,15 +50,15 @@ if "--readonly" not in argv or "--db" not in argv or argv[argv.index("--db") + 1
     sys.exit(4)
 records = json.loads((root / "data.json").read_text())["records"]
 slow = root / "slow"
-if "list" in argv and "wisp" not in argv and slow.exists():
+if "list" in argv and "--label" in argv and slow.exists():  # The selected read, not the children's.
     time.sleep(float(slow.read_text()))
 if "context" in argv:
     print(json.dumps(dict(beads_dir=str(root / ".beads"), is_redirected=False)))
 elif "wisp" in argv:
     print(json.dumps(dict(wisps=[])))
 elif "list" in argv:
-    label = argv[argv.index("--label") + 1]
-    print(json.dumps([r for r in records if label in r["labels"]]))
+    label = argv[argv.index("--label") + 1] if "--label" in argv else None  # None: the children read.
+    print(json.dumps([r for r in records if label is None or label in r["labels"]]))
 else:
     print("unexpected tracker command", file=sys.stderr)
     sys.exit(5)

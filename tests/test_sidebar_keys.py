@@ -1,5 +1,6 @@
 from tests.unit.test_filter_hide import drive
 import curses
+import importlib.metadata
 from contextlib import ExitStack
 from unittest.mock import patch
 from fixtures import Fixture
@@ -53,6 +54,11 @@ class Screen(Cells):
     get_wch = getch
 
 
+PANEL = [(f"Keys (? or Esc closes) · gmap {importlib.metadata.version('galaxy-map')}"
+          [: sidebar.WIDTH - 1]),
+         *sidebar.KEYS[1:]]
+
+
 class SidebarKeys(Fixture):
     def setUp(self):
         super().setUp()
@@ -79,9 +85,9 @@ class SidebarKeys(Fixture):
         return frame[1:1 + len(sidebar.KEYS)]
 
     def test_footer_advertises_keys(self):
-        self.assertEqual(sidebar.HELP, "Enter open n New c Claude x Codex s Spectre ? Keys q Quit")
+        self.assertEqual(sidebar.HELP, ["Enter Select n Open v Details ? Keys q Quit", "c Claude x Codex s Spectre"])
         frame = self.run_keys("q")[0]
-        self.assertEqual(frame[-1], sidebar.HELP)
+        self.assertEqual(frame[-2:], sidebar.HELP)
 
     def test_question_mark_toggles_panel_and_escape_closes(self):
         frames = self.run_keys("?", "?", "?", 27, "q")
@@ -89,23 +95,23 @@ class SidebarKeys(Fixture):
         # One flat list, no folder heading: in_progress work-b sorts ahead of open work-a.
         self.assertIn("Current B", rows[0])
         self.assertIn("Current A", rows[1])
-        self.assertEqual(self.body(frames[1]), sidebar.KEYS)
-        self.assertEqual(frames[1][-1], sidebar.HELP)
+        self.assertEqual(self.body(frames[1]), PANEL)
+        self.assertEqual(frames[1][-2:], sidebar.HELP)
         self.assertEqual(self.body(frames[2]), rows)
-        self.assertEqual(self.body(frames[3]), sidebar.KEYS)
+        self.assertEqual(self.body(frames[3]), PANEL)
         self.assertEqual(self.body(frames[4]), rows)
 
     def test_other_keys_and_click_close_panel_and_act(self):
         frames = self.run_keys("?", "j", "?", curses.KEY_MOUSE, "?", "q")
-        self.assertEqual(self.body(frames[1]), sidebar.KEYS)
+        self.assertEqual(self.body(frames[1]), PANEL)
         self.assertNotIn(sidebar.KEYS[0], frames[2])
         self.assertIn("Current A", frames[2][2])
         self.assertEqual(self.reversed[2], [2])  # j moved the selection to work-a.
-        self.assertEqual(self.body(frames[3]), sidebar.KEYS)
+        self.assertEqual(self.body(frames[3]), PANEL)
         self.assertNotIn(sidebar.KEYS[0], frames[4])
         self.assertEqual(self.reversed[4], [1])  # The click on row 1 selected work-b.
         self.assertEqual(self.bar.selected()["record"]["id"], "work-b")
-        self.assertEqual(self.body(frames[5]), sidebar.KEYS)  # q quits with the panel open.
+        self.assertEqual(self.body(frames[5]), PANEL)  # q quits with the panel open.
         self.assertTrue(self.bar.keys)
 
     def test_click_selects_row_on_mouse_v1_as_on_v2(self):
@@ -127,9 +133,9 @@ class SidebarKeys(Fixture):
         self.bar.toggle_keys()
         screen = Screen([], self.height())
         self.bar.draw(screen)
-        self.assertRegex(screen.text(0), r"Galaxy Map.*\ball\b")
+        self.assertRegex(screen.text(0), r"Galaxy Map.*\bshow\b")
         self.assertEqual({attr for ch, attr in screen.cells[0] if ch != " "}, {curses.A_BOLD})
-        self.assertEqual([screen.text(y) for y in range(1, 1 + len(sidebar.KEYS))], sidebar.KEYS)
+        self.assertEqual([screen.text(y) for y in range(1, 1 + len(sidebar.KEYS))], PANEL)
         # Without colour support no colour pair is used anywhere below the title (FR 7).
         self.assertFalse(any(attr & curses.A_COLOR for row in screen.cells[1:] for _, attr in row))
         # Labels stay default, not bold: the label half of each base keys line and the footer words.
@@ -141,11 +147,11 @@ class SidebarKeys(Fixture):
                 rows = [y for y in range(1, screen.height) if screen.text(y)[20:] == label]
                 self.assertEqual(len(rows), 1, label)
                 self.assertEqual({attr for _, attr in screen.cells[rows[0]][20:]}, {0}, label)
-        footer = screen.text(screen.height - 1)
-        for word in ("open", "New", "Claude", "Codex", "Spectre", "Keys", "Quit"):
+        for word in ("Select", "Open", "Details", "Keys", "Quit", "Claude", "Codex", "Spectre"):
             with self.subTest(footer=word):
-                x = footer.index(word)
-                self.assertEqual({attr for _, attr in screen.cells[screen.height - 1][x:x + len(word)]}, {0}, word)
+                y = next(y for y in (screen.height - 2, screen.height - 1) if word in screen.text(y))
+                x = screen.text(y).index(word)
+                self.assertEqual({attr for _, attr in screen.cells[y][x:x + len(word)]}, {0}, word)
 
     def test_click_in_picker_selects_topic(self):
         """Clicking a topic row in the picker selects it and advances to record step."""
@@ -166,3 +172,19 @@ class SidebarKeys(Fixture):
         frames = self.run_keys("s", curses.KEY_MOUSE, "q", mouse_y=2)
         self.assertIsNone(self.bar.agent_choice)
         self.assertIn("EDI", frames[1][2])
+
+    def test_one_key_mouse_takes_every_queued_event(self):
+        """A click's press and release arrive in one read: ncurses returns one
+        KEY_MOUSE for both.  Each queued event acts now, not a click late."""
+        queue = [(0, 0, 1, 0, curses.BUTTON1_PRESSED), (0, 0, 2, 0, curses.BUTTON1_PRESSED)]
+        def getmouse():
+            if not queue:
+                raise curses.error("no event")
+            return queue.pop(0)
+        screen = Screen([curses.KEY_MOUSE, ord("q")], self.height())
+        with patch("gmap.sidebar.curses.mousemask"), patch("gmap.sidebar.curses.mouseinterval"), \
+                patch("gmap.sidebar.curses.curs_set"), \
+                patch("gmap.sidebar.curses.getmouse", side_effect=getmouse):
+            self.bar.run(screen)
+        self.assertEqual(queue, [])
+        self.assertEqual(self.bar.selected()["record"]["id"], "work-a")  # Row 2, the second event.

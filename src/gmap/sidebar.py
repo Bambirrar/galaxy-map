@@ -17,12 +17,13 @@ from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 
-from gmap import harnesses, links, mapping, sessions, tracker, update
+from gmap import card, harnesses, links, mapping, sessions, tracker, update
 
 WIDTH = 58
 GRAY = 8  # Color 8 on 16+ color terminals; A_DIM below that (FR 7).
 RECONCILE_SECONDS = 5  # FR 13 default; config [sidebar] reconcile_seconds.
-ORIGIN_CHECK_SECONDS = 900  # FR 4: a git install's ls-remote cadence.
+TRACKER_SECONDS = 0  # Off by default (reads stay on r and writes); config [sidebar] tracker_seconds.
+UPDATE_CHECK_SECONDS = 900  # FR 10: the origin and index checks' cadence.
 RECONCILE_TICK_MS = 1000  # Bounded key-read timeout so an idle loop still ticks.
 BUSY_TICK_MS = 100  # FR 23: key-read timeout while background work is pending.
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
@@ -38,7 +39,12 @@ SESSION_ICONS = {
 ACTIVITY_ICONS = {
   "idle": ("□", curses.COLOR_YELLOW),
   "question": ("!", curses.COLOR_RED),
+  "waiting": ("⧗", curses.COLOR_CYAN),  # A shell or monitor will wake it; sorts with running.
+  "blocked": ("✋", curses.COLOR_RED),  # gmap-80: a dialog waits on Diego; sorts with question.
 }
+# P0 / P1 beads carry a flag in the row's first cells, carved from the topic column.
+PRIORITY_FLAGS = {0: curses.COLOR_RED, 1: curses.COLOR_YELLOW}
+FLAG_CELLS = 2
 BEAD_ICONS = {
   "open": ("○", None),
   "in_progress": ("◐", curses.COLOR_CYAN),
@@ -48,7 +54,7 @@ BEAD_ICONS = {
   "pinned": ("▪", None),
   "hooked": ("◇", curses.COLOR_CYAN),
 }
-HELP = "Enter open n New c Claude x Codex s Spectre ? Keys q Quit"
+HELP = ["Enter Select n Open v Details ? Keys q Quit", "c Claude x Codex s Spectre"]
 PICKER_HELP = {
   "topic": ["j/k, arrows move  Enter Choose  Esc Cancel  q Quit"],
   "record": [
@@ -59,7 +65,7 @@ PICKER_HELP = {
     "Type printable text (including q); Backspace edits",
     "Enter Create  Esc Back",
   ],
-  "harness": ["c Claude  x Codex  s Spectre  Esc Back  q Quit"],
+  "harness": ["c Claude  x Codex  s Spectre  v Details  Esc Back  q Quit"],
 }
 KEYS = [
   "Keys (? or Esc closes)",
@@ -72,16 +78,20 @@ KEYS = [
   "w                   Warmup: ON",
   "n                   pick topic and work to start",
   "r                   refresh",
-  "a                   show active / all",
+  "a                   active / show / open",
   "h                   hide work unless Alive",
+  "v                   read the bead; q closes",
+  "/                   search id/title; Esc clears",
+  "→ / ←               show / hide children",
   "Ctrl-d              close selected session",
   "q                   quit sidebar; work runs",
   "",
-  "Icons  ▶ Running  □ Idle  ! Question  ■ Exited",
-  "       · Not started  ? Unknown",
+  "Icons ▶ Running  □ Idle  ! Question  ✋ Blocked  ■ Exited",
+  "       ⧗ Waiting  · Not started  ? Unknown",
   "       ○ open  ◐ in_progress  ● blocked",
   "       ‖ deferred  ✓ closed  ▪ pinned",
   "       ◇ hooked  - any other status",
+  "       ⚑ P0 (red)  ⚑ P1 (yellow; ⚐ without color)",
 ]
 AGENT_HELP = ["Up/Down Choose agent  Enter Launch  Esc Back  q Quit"]
 PLACEHOLDER = [
@@ -114,11 +124,21 @@ def update_suffix(keys):
   return f" · Update: {keys['quit']}, gmap"
 
 
-def help_line(keys, registry):
-  parts = ["Enter open", f"{keys['new']} New"]
-  parts += [f"{entry['key']} {entry['label']}" for entry in registry.values()]
-  parts += [f"{keys['help']} Keys", f"{keys['quit']} Quit"]
-  return " ".join(parts)
+def help_line(keys, registry, quick=()):
+  """The work list's footer lines: one line when every shortcut fits the
+  sidebar, otherwise the actions first and the harnesses below (wrapped)."""
+  actions = ["Enter Select", f"{keys['new']} Open", f"{keys['view']} Details",
+             *[f"{entry['key']} {entry['label']}" for entry in quick],
+             f"{keys['help']} Keys", f"{keys['quit']} Quit"]
+  starts = [f"{entry['key']} {entry['label']}" for entry in registry.values()]
+  if len(" ".join([*actions, *starts])) <= WIDTH - 1:
+    return [" ".join([*actions[:-2], *starts, *actions[-2:]])]
+  lines = [" ".join(actions), ""]
+  for part in starts:
+    if lines[-1] and len(lines[-1]) + 1 + len(part) > WIDTH - 1:
+      lines.append("")
+    lines[-1] = f"{lines[-1]} {part}".strip()
+  return [line for line in lines if line]
 
 
 def picker_help(keys, registry):
@@ -135,7 +155,7 @@ def picker_help(keys, registry):
       f"Type printable text (including {keys['quit']}); Backspace edits",
       "Enter Create  Esc Back",
     ],
-    "harness": ["  ".join([*choices, "Esc Back", quit_])],
+    "harness": ["  ".join([*choices, f"{keys['view']} Details", "Esc Back", quit_])],
   }
 
 
@@ -143,11 +163,12 @@ def agent_help(keys):
   return [f"Up/Down Choose agent  Enter Launch  Esc Back  {keys['quit']} Quit"]
 
 
-def keys_lines(keys, registry, warmup=True):
+def keys_lines(keys, registry, warmup=True, quick=(), version=None):
   """The Keys overlay.  dec-39: one `c / x / s  start Claude / Codex / Spectre`
   line while it fits the sidebar, otherwise one line per harness, each cut to
   the sidebar width; an empty registry has no start line.  FR 31: the warmup
-  toggle's line follows the start lines."""
+  toggle's line follows the start lines.  FR 11: the first line ends with
+  ` · gmap <version>` when the running build has a version."""
   entries = list(registry.values())
   start = []
   if entries:
@@ -160,8 +181,11 @@ def keys_lines(keys, registry, warmup=True):
       if len(joined) <= WIDTH - 1
       else [f"{e['key']:<{KEY_COLUMN}}start {e['label']}"[: WIDTH - 1] for e in entries]
     )
+  header = f"Keys ({keys['help']} or Esc closes)"
+  if version:
+    header = f"{header} · gmap {version}"[: WIDTH - 1]
   return [
-    f"Keys ({keys['help']} or Esc closes)",
+    header,
     f"{keys['down']}/{keys['up']}, arrows, click  select work",
     "Enter               focus its terminal",
     "Ctrl-b ; or click   back to this sidebar",
@@ -171,8 +195,12 @@ def keys_lines(keys, registry, warmup=True):
     f"{keys['warmup']:<{KEY_COLUMN}}{warmup_text(warmup)}",
     f"{keys['new']:<{KEY_COLUMN}}pick topic and work to start",
     f"{keys['refresh']:<{KEY_COLUMN}}refresh",
-    f"{keys['active']:<{KEY_COLUMN}}show active / all",
+    f"{keys['active']:<{KEY_COLUMN}}active / show / open",
     f"{keys['hide']:<{KEY_COLUMN}}hide work unless Alive",
+    f"{keys['view']:<{KEY_COLUMN}}read the bead; q closes",
+    f"{keys['search']:<{KEY_COLUMN}}search id/title; Esc clears",
+    "→ / ←               show / hide children",
+    *[f"{entry['key']:<{KEY_COLUMN}}{entry['label']} ({entry['topic']})"[: WIDTH - 1] for entry in quick],
     "Ctrl-d              close selected session",
     f"{keys['quit']:<{KEY_COLUMN}}quit sidebar; work runs",
     *KEYS[KEYS.index("") :],
@@ -202,6 +230,14 @@ def notes_summary(notes):
   return text
 
 
+def dates_line(record):
+  """Opened and Updated, local YYYY-MM-DD HH:MM, when the record carries them."""
+  parts = [f"{name}: {card.local(record[key])}" for name, key in (("Opened", "created_at"),
+                                                                         ("Updated", "updated_at"))
+           if isinstance(record.get(key), str) and record[key]]
+  return [" · ".join(parts)] if parts else []
+
+
 def details_lines(record):
   """The right pane for a selected row without a session, from its in-memory
   record only (no tracker read)."""
@@ -209,10 +245,54 @@ def details_lines(record):
     record["id"],
     record["title"],
     f"Status: {record['status']}",
+    *dates_line(record),
     f"Assignee: {record.get('assignee') or 'unassigned'}",
     f"Notes: {notes_summary(record.get('notes'))}",
     "",
   ]
+
+
+PICKED = object()  # A read opened from the picker's harness step, not from a row.
+
+
+def esc_quits(pager):
+  """less's option binding Esc Esc to quit, when this less knows it
+  (--lesskey-content, less 6xx); older ones print "There is no ... option".
+  Not a lone Esc: mouse reports start with Esc, so binding it quit the
+  reader on the first wheel event."""
+  option = "--lesskey-content=\\e\\e quit"
+  try:
+    probe = subprocess.run([pager, option, "--version"], capture_output=True, text=True, timeout=5)
+  except (OSError, subprocess.SubprocessError):
+    return []
+  return [] if "There is no" in probe.stdout + probe.stderr else [option]
+
+
+def reader_command(root, record, back, details, hint=""):
+  """The right pane's card of one bead (gmap.card: bd show, comments and
+  history, rooted and read-only like every tracker read) in less with
+  mouse-wheel scrolling; hint is its agent-session line.  On q the pane runs
+  `back` (focus returns to the sidebar) and then execs `details`, passed as
+  the shell's arguments.  No session, no label, no tracker write."""
+  pager = shutil.which("less")
+  if pager is None:
+    raise ValueError("read: less unavailable")
+  bd = ["/usr/bin/env", "-u", "BEADS_DIR", shutil.which("bd") or "bd",
+        "--readonly", "--sandbox", "--db", str(tracker.beads_dir(root))]
+  # The prompt line says how to leave; the id's prompt metacharacters are escaped.
+  prompt = re.sub(r"([?:.%\\])", r"\\\1", record["id"]) + " · q or Esc Esc back · / search · wheel scrolls"
+  # --clear-screen paints from the top (a short card sat at the bottom);
+  # --tilde leaves the rows past the end blank.
+  options = [*esc_quits(pager), "--clear-screen", "--tilde", "-R", "--mouse", "--wheel-lines=3",
+             "-Ps" + prompt, "-Pm" + prompt]
+  render = shlex.join([sys.executable, "-m", "gmap.card", *(["--hint", hint] if hint else []),
+                       *bd, "--", record["id"]])
+  # The whole card is read before the pager starts: less fed a slow pipe can
+  # open away from the top.
+  script = (f"card=$({render} 2>&1); printf '%s\\n' \"$card\""
+            f" | {shlex.join([pager, *options])};"
+            f' {shlex.join(back)} >/dev/null 2>&1; exec "$@"')
+  return ["-c", str(Path(root).resolve()), "sh", "-c", script, "gmap-card", *details]
 
 
 def wheel_down():
@@ -221,18 +301,20 @@ def wheel_down():
   return getattr(curses, "BUTTON5_PRESSED", curses.REPORT_MOUSE_POSITION)
 
 
-def reconcile_seconds():
-  """FR 13: the user-configured reconciliation cadence, read fresh."""
+def reconcile_seconds(field="reconcile_seconds", default=RECONCILE_SECONDS, off=False):
+  """FR 13: the user-configured reconciliation cadence, read fresh; with
+  `off`, 0 is allowed (the tracker re-read's "never")."""
   path = sessions.config_path()
   try:
     config = tomllib.loads(path.read_text())
   except OSError:
-    return RECONCILE_SECONDS
+    return default
   except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
     raise ValueError(f"sidebar config: cannot parse {path}") from exc
-  value = config.get("sidebar", {}).get("reconcile_seconds", RECONCILE_SECONDS)
-  if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
-    raise ValueError(f"sidebar config: invalid reconcile_seconds in {path}")
+  value = config.get("sidebar", {}).get(field, default)
+  if (isinstance(value, bool) or not isinstance(value, (int, float))
+      or value < 0 or (value == 0 and not off)):
+    raise ValueError(f"sidebar config: invalid {field} in {path}")
   return value
 
 
@@ -401,12 +483,22 @@ def short_id(work_id, folder):
   return work_id
 
 
+def turn_ended(row, session, state):
+  """A live session left running: its Stop hook (or exit) ended a turn."""
+  if row["state"] != "Alive" or (row.get("session") or {}).get("activity") != "running":
+    return False
+  return state != "Alive" or (session or {}).get("activity") in (
+    "idle", "question", "waiting", "blocked"
+  )
+
+
 def tier(row):
   """Priority tier (FR 31): 1 a Question needs Diego now, 7 is closed.  A live
-  row with no activity sorts as Running."""
+  row with no activity sorts as Running.  gmap-80: a Blocked dialog (a
+  question with options) needs Diego now, so it sorts like Question."""
   if row["state"] == "Alive":
     activity = (row.get("session") or {}).get("activity")
-    return {"question": 1, "idle": 4}.get(activity, 3)
+    return {"question": 1, "blocked": 1, "idle": 4}.get(activity, 3)
   if row["state"] in (sessions.UNKNOWN, "Exited"):
     return 2
   if row["record"]["status"] in ("in_progress", "hooked"):
@@ -428,7 +520,7 @@ def work_key(row):
   except (TypeError, ValueError):
     timestamp = None
   position = tier(row)
-  pinned = "gmap:pinned" in record.get("labels", [])
+  pinned = harnesses.DISPATCH_SLOT_LABEL in record.get("labels", [])
   if pinned and position in (5, 6):
     position = 5
   return (
@@ -440,11 +532,16 @@ def work_key(row):
   )
 
 
-def work_rows(root, records, folders):
+def work_rows(root, records, folders, ledger=None, children=None):
   """One flat list of record rows; tiers depend on session state, so rows are
-  priority-sorted after the session probe (FR 1, FR 8)."""
+  priority-sorted after the session probe (FR 1, FR 8).  ledger, when read,
+  adds the unselected open records as `ledger` rows and marks every first-level
+  record `level1` (the open view)."""
   rows = []
-  for record in records:
+  level1 = tracker.first_level(ledger) if ledger is not None else set()
+  chosen = {record["id"] for record in records}
+  extra = [record for record in ledger or () if record["id"] not in chosen]
+  for record in [*records, *extra]:
     folder, reason = mapping.mapped(record, folders)
     rows.append(
       dict(
@@ -453,9 +550,46 @@ def work_rows(root, records, folders):
         reason=reason,
         session=None,
         state=sessions.NOT_STARTED,
+        ledger=record["id"] not in chosen,
+        level1=record["id"] in level1,
+        children=sorted((children or {}).get(record["id"], ()), key=child_key),
       )
     )
   return rows
+
+
+def children_of(root):
+  """tracker.children, or none when that read fails: the ▸ markers are an
+  aid, and a failed read must not cost the work list."""
+  try:
+    return tracker.children(root)
+  except (OSError, ValueError, subprocess.SubprocessError):
+    return {}
+
+
+def tracker_reads(root, ledger):
+  """The refresh's tracker reads, run at once (gmap-164): each bd call has a
+  fixed cost over a slow link, so they overlap instead of queueing.  Returns
+  (selected, open records or None, children); a failed selected or open read
+  raises as before, children_of keeps its own fallback."""
+  with ThreadPoolExecutor(3) as pool:
+    selected = pool.submit(tracker.selected, root)
+    opened = pool.submit(tracker.open_records, root) if ledger else None
+    children = pool.submit(children_of, root)
+    return selected.result(), opened.result() if opened else None, children.result()
+
+
+def child_key(record):
+  """Children under their parent: status in STATUS_ORDER, then the ID."""
+  status = record.get("status")
+  return (STATUS_ORDER.index(status) if status in STATUS_ORDER else len(STATUS_ORDER),
+          id_parts(record["id"]))
+
+
+def id_parts(work_id):
+  """The ID with its numbers compared as numbers (pau-91 before pau-148)."""
+  return [(0, int(part), "") if part.isdigit() else (1, 0, part)
+          for part in re.split(r"(\d+)", work_id) if part]
 
 
 def cells(text):
@@ -479,11 +613,39 @@ def clipped(text, width):
   return result
 
 
-def topic_cell(row):
-  name = mapping.text(row["folder"]["name"] if row["folder"] else "unfiled")
-  if cells(name) > TOPIC_CELLS:
-    name = clipped(name, TOPIC_CELLS - 1) + "…"
-  return name + " " * (TOPIC_CELLS - cells(name))
+def pick_precheck(record, harness, agent):
+  """gmap-50: the one validation both pick paths (FR 20) run before touching
+  the row: the harness/agent must form a valid native command for this record.
+  Returns whether the gmap:show write is still owed before the launch."""
+  sessions.native_command(harness, record, agent)
+  return "gmap:show" not in record.get("labels", [])
+
+
+# The open view's status order inside a topic: work in hand first.
+STATUS_ORDER = ("in_progress", "blocked", "open", "deferred", "pinned", "hooked", "closed")
+
+
+def topic_key(row):
+  """Topic (unfiled last), status in STATUS_ORDER, then the ID with its
+  numbers compared as numbers (pau-91 before pau-148)."""
+  record, folder = row["record"], row["folder"]
+  status = record.get("status")
+  return (folder is None, folder["name"].lower() if folder else "",
+          STATUS_ORDER.index(status) if status in STATUS_ORDER else len(STATUS_ORDER),
+          id_parts(record["id"]))
+
+
+def topic_cell(row, tail=False, expanded=None):
+  """The topic, blank when tail; a child row's tree glyph, or a parent's
+  ▸ / ▾ (expanded), takes the cell's last column, so no column shifts."""
+  if row.get("child"):
+    return " " * (TOPIC_CELLS - FLAG_CELLS - 1) + row["child"]
+  room = TOPIC_CELLS - FLAG_CELLS - (0 if expanded is None else 2)
+  name = "" if tail else mapping.text(row["folder"]["name"] if row["folder"] else "unfiled")
+  if cells(name) > room:
+    name = clipped(name, room - 1) + "…"
+  name += " " * (room - cells(name))  # Grouped: the topic heads its group only.
+  return name if expanded is None else name + " " + ("▾" if expanded else "▸")
 
 
 def footer_segments(text):
@@ -577,7 +739,7 @@ class Palette:
         break
 
 
-def row_draw(palette, screen, y, row, id_width, limit, selected):
+def row_draw(palette, screen, y, row, id_width, limit, selected, tail=False, expanded=None):
   """Draw one work row: gray topic, colored session and bead icons, gray short
   ID, bold title, gray reason. Truncation drops the reason first, then ends
   the title with an ellipsis; the icon and ID columns never shift (FR 1-7)."""
@@ -598,13 +760,16 @@ def row_draw(palette, screen, y, row, id_width, limit, selected):
   short = mapping.text(short_id(record["id"], row["folder"]))
   title = mapping.text(record["title"])
   reason = mapping.text(row["reason"]) if row["reason"] else ""
-  topic = topic_cell(row)
+  topic = topic_cell(row, tail, expanded)
+  flag_color = PRIORITY_FLAGS.get(record.get("priority"))
+  flag = " " if flag_color is None else "⚐" if flag_color == curses.COLOR_YELLOW and not palette.colors else "⚑"
   fixed = TOPIC_CELLS + 6 + id_width
   if cells(title) > limit - fixed:
     title, reason = clipped(title, max(limit - fixed - 1, 0)) + "…", ""
   elif fixed + cells(title) + (3 + cells(reason) if reason else 0) > limit:
     reason = ""
   segments = [
+    (flag + " " * (FLAG_CELLS - 1), flag_color),
     (topic, "gray"),
     (" ", None),
     (session_glyph, session_color),
@@ -613,7 +778,7 @@ def row_draw(palette, screen, y, row, id_width, limit, selected):
     (" ", None),
     (short + " " * (id_width - cells(short)), "gray"),
     (" ", None),
-    (title, "bold"),
+    (title, "gray" if row.get("child") and record["status"] == "closed" else "bold"),
   ]
   if reason:
     segments.append((" ", None))
@@ -622,6 +787,17 @@ def row_draw(palette, screen, y, row, id_width, limit, selected):
 
 
 class Sidebar:
+  @property
+  def message(self):
+    return self._message
+
+  @message.setter
+  def message(self, value):
+    # The message line shows a failure in red only while its text is the
+    # failure's; any later non-failure message clears the red (gmap-44).
+    self._message = value
+    self.failed = False
+
   def __init__(self, root, viewer, runner=None):
     """runner: an Executor for background reads (FR 16); None reads synchronously."""
     self.root, self.viewer, self.runner = root, viewer, runner
@@ -639,32 +815,47 @@ class Sidebar:
     self._launched = 0  # Completed launches; tags which tmux reads follow them.
     self._tags = {}  # tmux-state read job -> _launched when it was requested.
     self._failed = ""  # A write failure held while a modal is open (FR 22).
-    self.failure = ""  # The write failure shown in red on the message line.
+    self._message = ""  # The message line's content; failures set it red-flagged.
     self.saving = False  # q waits here for queued writes (FR 24).
     self.rows, self.index, self.shown, self.top = [], None, None, 0
     self.follow = True
     self.active = True
     self.all_rows = []
-    self.error = self.message = ""
+    self.error = ""
     self.keys = False
     self.picker = None
     self.agent_choice = None
     self.confirm = None
+    self.query, self.searching = "", False  # The / search over the work list.
+    self.ledger = False  # a's third state: first-level open records of the ledger.
+    self.pane_width = WIDTH  # Sidebar pane width; the user's divider drag updates it.
+    self._window_cols = None  # Last seen window width, to tell a drag from a window resize.
     self.warmup = True  # FR 31: per sidebar run, kept across refreshes.
     self._pastes = []  # FR 30: pending pastes of this run's starts, polled by run().
     self._tokens = set()  # FR 26: unknown-token warnings already shown this run.
     self._results = {}  # Launch links FR 8: result file name -> when first seen.
     self.reconcile_seconds = reconcile_seconds()
+    # Beads change outside the sidebar (agents, intake, a shell): re-read the
+    # tracker on this cadence, and when a session's turn ends (apply_read).
+    self.tracker_seconds = reconcile_seconds("tracker_seconds", TRACKER_SECONDS, off=True)
+    self._tracker_due = time.monotonic() + (self.tracker_seconds or 0)
+    # FR 10: the origin and index checks' cadence, read once at startup like
+    # tracker_seconds; 0 turns both network checks off (the installed check
+    # keeps running).
+    self.update_check_seconds = reconcile_seconds(
+        "update_check_seconds", UPDATE_CHECK_SECONDS, off=True)
     self._reconcile = time.monotonic() + self.reconcile_seconds
     self._held_rows = (
       None  # None = no held read; dict = held states; False = held read failed
     )
-    # Update notice (FR 1-8): the running build, read once; both result flags.
+    # Update notice (FR 1-10): the running build, read once; the result
+    # flags of the installed, origin and index checks.
     self.update_start = update.running()
     self.update_installed = False
     self.update_origin = False
-    self._origin_due = time.monotonic() + ORIGIN_CHECK_SECONDS
-    self._origin_thread = None  # At most one ls-remote in flight (FR 8).
+    self.update_index = False
+    self._origin_due = time.monotonic() + (self.update_check_seconds or 0)
+    self._origin_thread = None  # At most one network check in flight (FR 8).
     self._quit = False  # A result landing after quit is discarded.
     self.refresh()
 
@@ -685,11 +876,15 @@ class Sidebar:
     keypress).  Their warnings are the status message until a refresh
     produces none."""
     self.key_map, self.registry, self.harness_warnings = harnesses.load()
+    self.quick, quick_warnings = harnesses.load_quick(self.key_map, self.registry)
+    self.harness_warnings = [*self.harness_warnings, *quick_warnings]
     keys = self.key_map
-    self.help = help_line(keys, self.registry)
+    self.help = help_line(keys, self.registry, getattr(self, "quick", {}).values())
     self.picker_help = picker_help(keys, self.registry)
     self.agent_help = agent_help(keys)
-    self.key_lines = keys_lines(keys, self.registry, getattr(self, "warmup", True))
+    self.key_lines = keys_lines(keys, self.registry, getattr(self, "warmup", True),
+                                getattr(self, "quick", {}).values(),
+                                (getattr(self, "update_start", None) or {}).get("version"))
     self.placeholder = placeholder_text(self.registry)
     self.harness_keys = {ord(e["key"]): name for name, e in self.registry.items()}
     self.actions = {
@@ -697,6 +892,8 @@ class Sidebar:
       curses.KEY_DOWN: lambda: self.move(1),
       ord(keys["up"]): lambda: self.move(-1),
       curses.KEY_UP: lambda: self.move(-1),
+      curses.KEY_RIGHT: lambda: self.expand(True),
+      curses.KEY_LEFT: lambda: self.expand(False),
       10: self.open,
       13: self.open,
       curses.KEY_ENTER: self.open,
@@ -705,15 +902,19 @@ class Sidebar:
       ord(keys["active"]): self.toggle_active,
       ord(keys["hide"]): self.hide,
       ord(keys["warmup"]): self.toggle_warmup,
+      ord(keys["view"]): self.read,
+      ord(keys["search"]): self.search,
       4: self.ask_close,
     }
     for code, name in self.harness_keys.items():
       self.actions[code] = lambda name=name: self.start(name)
+    for name, entry in getattr(self, "quick", {}).items():
+      self.actions[ord(entry["key"])] = lambda name=name: self.quick_start(name)
     self.message = "; ".join(self.harness_warnings)
 
   def refresh_now(self):
     try:
-      records = tracker.selected(self.root)
+      records, ledger, children = tracker_reads(self.root, self.wants_ledger())
       folders, warnings = mapping.discover(self.root)
     except (OSError, ValueError) as exc:
       self.error = str(exc)  # Keep the last rows; existing terminals continue.
@@ -721,7 +922,7 @@ class Sidebar:
     selected = self.selected()
     warnings = [*getattr(self, "harness_warnings", ()), *warnings]
     self.error, self.message = "", "; ".join(warnings)
-    self.all_rows = self.unhidden(work_rows(self.root, records, folders))
+    self.all_rows = self.unhidden(work_rows(self.root, records, folders, ledger, children))
     self._synced = getattr(self, "_synced", 0) + 1
     self.reconcile_sessions(selected)
 
@@ -729,6 +930,7 @@ class Sidebar:
     """FR 17: the tracker+discovery read (startup, r, post-write); at most
     one at a time, and a request while one runs schedules exactly one
     follow-up.  Its rows then get their own tmux-state read (collect)."""
+    self._tracker_due = time.monotonic() + (getattr(self, "tracker_seconds", 0) or 0)
     if self._read is None:
       self._read = self.runner.submit(self.fetch, (self._synced, self._epoch))
     else:
@@ -751,9 +953,34 @@ class Sidebar:
 
   def fetch(self, synced):
     """Background read: tracker and manifests (no tmux read)."""
-    records = tracker.selected(self.root)
+    records, ledger, children = tracker_reads(self.root, self.wants_ledger())
     folders, warnings = mapping.discover(self.root)
-    return work_rows(self.root, records, folders), warnings, synced
+    return work_rows(self.root, records, folders, ledger, children), warnings, synced
+
+  def wants_ledger(self):
+    """The open view and a search cover unselected records too."""
+    return getattr(self, "ledger", False) or bool(getattr(self, "query", ""))
+
+  def load_ledger(self):
+    """Read the whole ledger now (entering the open view or a search) unless
+    the held rows already have it; later refreshes keep reading it."""
+    if any(row.get("level1") or row.get("ledger") for row in self.all_rows):
+      return
+    try:
+      ledger = tracker.open_records(self.root)
+      folders, _ = mapping.discover(self.root)
+      children = children_of(self.root)
+    except (OSError, ValueError) as exc:
+      self.message = str(exc)
+      return
+    held = {row["record"]["id"]: row for row in self.all_rows}
+    level1 = tracker.first_level(ledger)
+    for row in held.values():
+      row["level1"] = row["record"]["id"] in level1
+    self.all_rows += self.unhidden([
+      row for row in work_rows(self.root, [], folders, ledger, children)
+      if row["record"]["id"] not in held
+    ])
 
   def fetch_states(self, rows, warnings, synced):
     """Background read: one batched tmux read; the states apply on the loop."""
@@ -768,7 +995,10 @@ class Sidebar:
     self.collect_writes()
     self.collect_launches()
     if getattr(self, "_failed", "") and not self.modal():
-      self.message = self.failure = self._failed  # FR 22: shown once no modal is open.
+      # FR 22: shown once no modal is open; the red flag rides with this
+      # assignment and clears on the next ordinary message (gmap-44).
+      self._message = self._failed
+      self.failed = True
       self._failed = ""
     job = getattr(self, "_tmux", None)
     if job is not None and job.done():
@@ -809,6 +1039,10 @@ class Sidebar:
     elif isinstance(exc, (OSError, ValueError)):
       if picker["step"] == "record":
         picker.update(step="topic", index=picker["topics"].index(picker["topic"]))
+      else:
+        # gmap-43: '+' advanced off the record step while the read ran; keep
+        # the failure for the Esc back to that step, which would clear it.
+        picker["failed"] = str(exc)
       self.message = str(exc)
     else:
       raise exc
@@ -897,9 +1131,10 @@ class Sidebar:
     link's prompt (Goals, FR 9-10), whatever this run's toggle."""
     harness, agent = row["starting"]["launch"]
     start = row["starting"]
+    # A handed-off request and a quick start carry a prompt: warmup on plus it.
     job = self.runner.submit(
       sessions.launch, self.root, dict(row["record"]), row["folder"], harness, agent,
-      **(dict(prompt=start["prompt"]) if "request" in start else self.warmup_off(start["warmup"])),
+      **(dict(prompt=start["prompt"]) if "prompt" in start else self.warmup_off(start["warmup"])),
     )
     self._launches.append((job, row))
 
@@ -1011,10 +1246,20 @@ class Sidebar:
       exc = job.exception()
       if exc is None:
         self._launched += 1
-        row["session"], row["starting"]["launched"] = self.briefed(job.result()), self._launched
+        session = job.result()
+        # FR 10 (gmap-130): a no-inject launch's warning rides the result
+        # line, not the status; pop it before briefed() drains "warnings".
+        # A real launch session is a dict; anything but a non-empty string
+        # is no warning.
+        launch_warning = session.pop("launch_warning", None) if isinstance(session, dict) else None
+        if not isinstance(launch_warning, str) or not launch_warning:
+          launch_warning = None
+        row["session"], row["starting"]["launched"] = self.briefed(session), self._launched
         self.request_states()  # FR 13/17, B12: post-launch tmux-state read.
+        self.focus_started(row)
         self.report(row["starting"].get("request"), True,
-                    f"started {row['record']['id']} ({row['starting']['launch'][0]})")
+                    f"started {row['record']['id']} ({row['starting']['launch'][0]})"
+                    + (f"; {launch_warning}" if launch_warning else ""))
       elif isinstance(exc, (OSError, ValueError, subprocess.SubprocessError)):
         self.drop_start(row)
         self.message = str(exc)
@@ -1104,8 +1349,11 @@ class Sidebar:
         row for row in self.unhidden(rows) if row["record"]["id"] not in ids
       ] + starts
     held = {row["record"]["id"]: row for row in self.all_rows}
+    ended = False
     for work_id, session, state, reason in states:
       row = held.get(work_id)
+      if warnings is None and row is not None and turn_ended(row, session, state):
+        ended = True
       start = row and row.get("starting")
       if start:
         if start["launched"] is None or tag is None or tag < start["launched"]:
@@ -1117,6 +1365,8 @@ class Sidebar:
         if reason:
           row["reason"] = reason
     self.filter_rows(selected)
+    if ended:  # The agent may have changed its bead: read the tracker.
+      self.request_read()
 
   def reading(self):
     """A background read of either kind, a queued write, a write-dependent
@@ -1243,6 +1493,8 @@ class Sidebar:
       if time.monotonic() >= deadline:
         self._reconcile = time.monotonic() + self.reconcile_seconds
         self.request_states()  # B12: tmux state only, no bd process.
+      if getattr(self, "tracker_seconds", 0) and time.monotonic() >= self._tracker_due:
+        self.request_read()
       return
     held = getattr(self, "_held_rows", None)
     if modal:
@@ -1277,28 +1529,38 @@ class Sidebar:
       self.reconcile_sessions(self.selected())
 
   def update_due(self):
-    """FR 3-8, NFR Cost/Timeout: on each reconcile tick the installed check
+    """FR 3-10, NFR Cost/Timeout: on each reconcile tick the installed check
     compares the PATH gmap's build with the recorded running one, and every
-    ORIGIN_CHECK_SECONDS a git install's remote answers ls-remote on its own
-    daemon thread — never the tracker runner, at most one at a time.  Both
-    are silent: neither ever writes a status message.  A missing gmap or an
-    unreadable installed record clears the installed flag; a failed origin
-    check leaves the previous origin result unchanged."""
+    update_check_seconds a network check runs on its own daemon thread — a
+    git install's remote answers ls-remote (FR 4), an index install the
+    newest PyPI release (FR 9) — never the tracker runner, at most one at a
+    time.  All are silent: none ever writes a status message.  A missing
+    gmap or an unreadable installed record clears the installed flag; a
+    failed origin or index check leaves the previous result unchanged."""
     start = getattr(self, "update_start", None)
     if not update.tracking(start):
       return
     now = time.monotonic()
     if now >= getattr(self, "_reconcile", float("inf")):
       self.update_installed = update.installed_update(start, update.installed())
+    if not getattr(self, "update_check_seconds", 0):
+      return  # FR 10: 0 turns both network checks off; the installed check
+      # above keeps running.
     target = update.origin(start)
+    index_version = None if target is not None else update.index(start)
+    if target is None and index_version is not None:
+      # FR 9: an index install asks PyPI; a git install asks its origin (FR 4).
+      check, args = self._index_check, (index_version,)
+    elif target is not None:
+      check, args = self._origin_check, target
+    else:
+      return  # Neither kind: nothing to ask.
     thread = getattr(self, "_origin_thread", None)
-    if (target is None or now < getattr(self, "_origin_due", float("inf"))
+    if (now < getattr(self, "_origin_due", float("inf"))
         or (thread is not None and thread.is_alive())):
       return
-    self._origin_due = now + ORIGIN_CHECK_SECONDS
-    url, revision, commit = target
-    self._origin_thread = threading.Thread(
-      target=self._origin_check, args=(url, revision, commit), daemon=True)
+    self._origin_due = now + self.update_check_seconds
+    self._origin_thread = threading.Thread(target=check, args=args, daemon=True)
     self._origin_thread.start()
 
   def _origin_check(self, url, revision, commit):
@@ -1307,14 +1569,38 @@ class Sidebar:
     if head is not None and not getattr(self, "_quit", False):
       self.update_origin = head != commit
 
+  def _index_check(self, version):
+    newest = update.index_version()
+    # FR 7-9: a failed check keeps the previous result; a late one is dropped.
+    if newest is not None and not getattr(self, "_quit", False):
+      self.update_index = newest != version
+
   def filter_rows(self, selected):
+    if self.wants_ledger():
+      self.load_ledger()  # A tracker read begun before the ledger was wanted lacks it.
     self.all_rows.sort(key=work_key)
-    self.rows = [
-      row
-      for row in self.all_rows
-      if row["state"] in ("Alive", "Exited", sessions.UNKNOWN)
-      or not (self.active or row["record"]["status"] == "closed")
-    ]
+    query = getattr(self, "query", "").lower()
+    live = ("Alive", "Exited", sessions.UNKNOWN)
+    if query:  # A search covers every held row, the ledger's included.
+      self.rows = [row for row in self.all_rows
+                   if query in f"{row['record']['id']} {row['record'].get('title', '')}".lower()]
+    elif getattr(self, "ledger", False):  # Open view: first-level open records,
+      # grouped by topic, then by status, then by ID.
+      self.rows = sorted((row for row in self.all_rows if row["state"] in live
+                          or (row.get("level1") and row["record"]["status"] != "closed")),
+                         key=topic_key)
+    else:
+      self.rows = [
+        row
+        for row in self.all_rows
+        if not row.get("ledger") and (row["state"] in live
+        or not (self.active or row["record"]["status"] == "closed"))
+      ]
+    self.rows = self.with_children(self.rows)
+    # The open view names each topic once, on its group's first row.
+    self._tails = {index for index in range(1, len(self.rows))
+                   if getattr(self, "ledger", False) and not query
+                   and self.rows[index]["folder"] == self.rows[index - 1]["folder"]}
     choices = [i for i, row in enumerate(self.rows) if row["record"]]
     kept = [
       i
@@ -1322,12 +1608,84 @@ class Sidebar:
       if selected and self.rows[i]["record"]["id"] == selected["record"]["id"]
     ]
     self.index = None
+    follow = getattr(self, "follow", True)
     if choices:
       self.select((kept or choices)[0])
+      if kept:  # A refresh that keeps the selection keeps a wheel-scrolled view.
+        self.follow = follow
+
+  def with_children(self, rows):
+    """Each expanded row is followed by its children, one level: the held
+    row of a child that has one (its session state), else a fresh row."""
+    expanded = getattr(self, "expanded", set())
+    if not expanded:
+      return rows
+    held = {row["record"]["id"]: row for row in self.all_rows}
+    out = []
+    for row in rows:
+      out.append(row)
+      kids = row["children"] if row["record"]["id"] in expanded and not row.get("child") else ()
+      for n, record in enumerate(kids):
+        base = held.get(record["id"]) or dict(
+          record=record, folder=row["folder"], reason="", session=None,
+          state=sessions.NOT_STARTED, ledger=False, level1=False, children=[])
+        out.append(dict(base, child="└" if n == len(kids) - 1 else "├",
+                        parent=row["record"]["id"]))
+    return out
+
+  def expand(self, opened):
+    """→ opens the selected row's children, ← closes them (from a child too:
+    the selection returns to its parent)."""
+    row = self.selected()
+    if row is None:
+      return
+    parent = row.get("parent") if row.get("child") else row["record"]["id"]
+    if row.get("child") and opened:
+      return
+    if not row.get("child") and not row.get("children"):
+      return
+    self.expanded = getattr(self, "expanded", set())
+    (self.expanded.add if opened else self.expanded.discard)(parent)
+    target = next((r for r in self.rows if r["record"]["id"] == parent and not r.get("child")), row)
+    self.filter_rows(target)
+
+  def search(self):
+    """/: type to filter the list by id or title; Enter keeps the filter,
+    Esc clears it."""
+    self.searching, self.query = True, getattr(self, "query", "")
+
+  def search_key(self, key, character):
+    """A key while typing a search; False when not searching."""
+    if not getattr(self, "searching", False):
+      return False
+    selected = self.selected()
+    if key == 27:
+      self.searching, self.query = False, ""
+    elif key in (10, 13, curses.KEY_ENTER):
+      self.searching = False
+    elif key in (curses.KEY_BACKSPACE, 127, 8):
+      self.query = self.query[:-1]
+    elif key in (curses.KEY_DOWN, curses.KEY_UP):
+      self.move(1 if key == curses.KEY_DOWN else -1)
+      return True
+    elif character.isprintable() and character:
+      self.query += character
+      self.load_ledger()
+    else:
+      return True
+    self.filter_rows(selected)
+    return True
 
   def toggle_active(self):
     selected = self.selected()
-    self.active = not self.active
+    # a cycles active -> all (selected) -> open (first-level ledger records).
+    if self.active:
+      self.active = False
+    elif not getattr(self, "ledger", False):
+      self.ledger = True
+      self.load_ledger()
+    else:
+      self.active, self.ledger = True, False
     self.filter_rows(selected)
 
   def selected(self):
@@ -1348,6 +1706,16 @@ class Sidebar:
   def show(self):
     """Display the selected owned terminal; other natives keep running."""
     row = self.selected()
+    view = getattr(self, "_bead_view", None)
+    if view is not None:
+      # A read stays while the selection it was opened on stays (refreshes
+      # re-select the same row); another selection replaces it.
+      # A read from the picker stays while the picker still offers that bead.
+      picker = getattr(self, "picker", None) or {}
+      offered = picker.get("step") == "harness" and (picker.get("record") or {}).get("id")
+      if view[0] == (PICKED if offered == view[1] else row and row["record"]["id"]):
+        return
+      self._bead_view = None
     session = row and row["session"]
     if session and row["state"] != sessions.UNKNOWN:
       try:  # The wheel belongs to the agent pane, not to the viewer's copy-mode.
@@ -1361,6 +1729,14 @@ class Sidebar:
       # stays the final line (and final argument).
       details = details_lines(row["record"]) if row else []
       key, command = None, [*PLACEHOLDER, *details, self.placeholder]
+      if row and row["record"].get("id"):
+        # The bead's card (gmap.card) in the pane, unfocused; v focuses it.
+        pane = os.environ.get("TMUX_PANE")
+        back = nested("select-pane", "-t", pane) if pane else ["true"]
+        try:
+          command = reader_command(self.root, row["record"], back, command, self.no_session_hint())
+        except ValueError:
+          pass  # No less: the plain details.
     viewing = command if row and not key else None
     if key != self.shown or viewing != getattr(self, "_viewing", None):
       try:
@@ -1382,9 +1758,48 @@ class Sidebar:
       if not pane or self.viewer in sessions.tmux("list-panes", "-t", pane, "-F", "#{pane_id}").split():
         raise
     self.viewer = split_viewer(pane, *command)
-    sessions.tmux("resize-pane", "-t", pane, "-x", str(WIDTH))
+    sessions.tmux("resize-pane", "-t", pane, "-x", str(self.pane_width))
+
+  def read(self, record=None):
+    """v: the whole bead (description, notes, comments) in the right pane,
+    focused for scrolling; q there returns to the sidebar."""
+    row = self.selected()
+    record = record or (row and row["record"])
+    if not record or not record.get("id"):
+      return
+    pane = os.environ.get("TMUX_PANE")
+    back = nested("select-pane", "-t", pane) if pane else ["true"]
+    details = [*PLACEHOLDER, *details_lines(record), self.placeholder]
+    hint = self.no_session_hint()
+    session = row and record is row["record"] and row["session"]
+    if session and row["state"] != sessions.UNKNOWN:
+      # A row with a session: q puts its terminal back in the pane.
+      entry = self.registry.get(session.get("harness"), {})
+      agent = entry.get("label") or session.get("harness") or "agent"
+      details, hint = nested("attach-session", "-t", session["name"]), (
+        f"{agent} session: {row['state']} · q returns to it · Enter focuses it")
+    try:
+      self.respawn_viewer(*reader_command(self.root, record, back, details, hint))
+      sessions.tmux("select-pane", "-t", self.viewer)
+    except (OSError, ValueError) as exc:
+      self.message = str(exc)
+      return
+    picker = getattr(self, "picker", None) or {}
+    picked = picker.get("step") == "harness" and picker.get("record") is record
+    self._bead_view = (PICKED if picked else row and row["record"]["id"], record["id"])
+    # The pane shows neither a session nor details: the next show respawns it.
+    self.shown, self._viewing = None, "read"
+    self.message = ""
+
+  def no_session_hint(self):
+    """The card's line for a bead without an agent session."""
+    choices = " · ".join(f"{e['key']} {e['label']}" for e in self.registry.values())
+    return "No agent session" + (f" · start one: {choices}" if choices else "")
 
   def open(self):
+    if getattr(self, "_bead_view", None) is not None:
+      sessions.tmux("select-pane", "-t", self.viewer)
+      return
     self.show()
     if self.shown:
       sessions.tmux("select-pane", "-t", self.viewer)
@@ -1393,7 +1808,16 @@ class Sidebar:
     else:
       self.message = "No managed terminal to open"
 
+  def focus_started(self, row):
+    """A new session takes the focus, so its input is ready to type in;
+    not while its briefing paste is pending: focusing cancels it (FR 30)."""
+    name = (row.get("session") or {}).get("name")
+    if name and self.selected() is row and not any(
+        p["session"] == name for p in getattr(self, "_pastes", ())):
+      self.open()
+
   def start(self, harness, agent=None, row=None):
+    self._bead_view = None  # A launched session takes the pane back.
     row = self.selected() if row is None else row
     if row is None:
       return
@@ -1407,6 +1831,11 @@ class Sidebar:
       self.choose_agent(row["record"], "work", harness)
       return
     try:
+      if "gmap:show" not in row["record"].get("labels", []):
+        # A ledger row (open view or search) is selected as the picker does.
+        tracker.select(self.root, row["record"]["id"])
+        row["record"].setdefault("labels", []).append("gmap:show")
+        row["ledger"] = False
       row["session"] = self.briefed(sessions.launch(
         self.root, row["record"], row["folder"], harness, agent, **self.warmup_off()
       ))
@@ -1414,6 +1843,7 @@ class Sidebar:
       self.filter_rows(row)
       if self.runner is not None:
         self.request_states()  # FR 13/17, B12: post-launch tmux-state read.
+      self.focus_started(row)
     except ValueError as exc:
       self.message = str(exc)
 
@@ -1503,6 +1933,7 @@ class Sidebar:
         filter="",
         index=0,
         record=None,
+        failed="",  # gmap-43: a candidate-read failure kept for the Esc back to the record step.
       )
       self.keys = False
       self.message = "; ".join(warnings)
@@ -1528,8 +1959,8 @@ class Sidebar:
       self.pick_harness_background(record, harness, agent)
       return
     try:
-      sessions.native_command(harness, record, agent)
-      if "gmap:show" not in record.get("labels", []):
+      show_owed = pick_precheck(record, harness, agent)
+      if show_owed:
         tracker.select(self.root, record["id"])
         record.setdefault("labels", []).append("gmap:show")
       self.picker = None
@@ -1553,7 +1984,7 @@ class Sidebar:
     filtered as Alive and selected; the needed write is queued and the launch
     follows it.  A create still running (no ID yet) launches when it settles."""
     try:
-      sessions.native_command(harness, record, agent)
+      show_owed = pick_precheck(record, harness, agent)
     except ValueError as exc:
       self.message = str(exc)
       return
@@ -1575,12 +2006,52 @@ class Sidebar:
     self.filter_rows(row)
     if not record["id"]:
       return
-    if "gmap:show" in record["labels"]:
-      self.launch_start(row)
-    else:
+    if show_owed:
       self.queue_write(
         lambda exc: self.settle_select(row, exc), tracker.select, self.root, record["id"]
       )
+    else:
+      self.launch_start(row)
+
+  def quick_start(self, name):
+    """[quick.<name>]: create a record in the entry's topic (its label,
+    gmap:show, gmap:session, the entry's labels and assignee) and start the
+    entry's harness on it with warmup and the entry's prompt.  The row shows
+    at once, selected and starting; the session takes the focus."""
+    entry = self.quick[name]
+    if self.error:
+      self.message = "Start disabled until Refresh succeeds"
+      return
+    if getattr(self, "runner", None) is None:
+      self.message = f"{entry['label']}: needs the background runner"
+      return
+    try:
+      folders, _ = mapping.discover(self.root)
+    except (OSError, ValueError) as exc:
+      self.message = str(exc)
+      return
+    where = (Path(self.root) / entry["topic"]).resolve()
+    topic = next((f for f in folders if Path(f["path"]).resolve() == where), None)
+    if topic is None:
+      self.message = f"{entry['label']}: no topic folder {entry['topic']}"
+      return
+    pending = dict(id="", title=entry["title"], status="open", issue_type=entry["type"],
+                   labels=tracker.create_labels(topic["label"], entry["labels"]))
+    row = work_rows(self.root, [pending], folders)[0]
+    row.update(state="Alive", reason="starting…", starting=dict(
+      launch=(entry["harness"], None), reason=row["reason"], launched=None,
+      warmup=True, prompt=entry["prompt"]))
+    self._bead_view = None
+    self.all_rows.append(row)
+    self.filter_rows(row)
+    created = []
+    self.queue_write(
+      lambda exc: self.settle_create(pending, created, topic, exc),
+      lambda: created.append(tracker.create(
+        self.root, entry["title"], topic["label"], kind=entry["type"],
+        labels=entry["labels"], assignee=entry["assignee"])),
+    )
+    self.message = ""
 
   def choose_agent(self, record, origin, harness):
     # The chooser opens on the default agent: the preferred default when
@@ -1637,15 +2108,18 @@ class Sidebar:
       return False
     picker = self.picker
     if key == 27:
+      kept = picker.get("failed")  # gmap-43: a candidate read that failed off the record step.
       if picker["step"] == "topic":
         self.picker = None
+        self.show()
       elif picker["step"] in ("harness", "title"):
         picker["step"] = "record"
+        self.show()  # A read opened from this step goes with it.
       else:
         if picker.get("loading") is not None:
           picker["loading"].cancel()  # FR 18: Esc while loading abandons the read.
         picker.update(step="topic", index=0, loading=None)
-      self.message = ""
+      self.message = kept if kept and picker["step"] == "record" else ""
     elif picker["step"] == "title":
       if key in (10, 13, curses.KEY_ENTER):
         title = picker["title"].strip()
@@ -1656,7 +2130,7 @@ class Sidebar:
           topic, created = picker["topic"], []
           pending = dict(
             id="", title=title, status="open",
-            labels=[topic["label"], "gmap:show", "gmap:session"],
+            labels=tracker.create_labels(topic["label"]),
           )
           self.queue_write(
             lambda exc: self.settle_create(pending, created, topic, exc),
@@ -1671,17 +2145,20 @@ class Sidebar:
             self.pick_record(record)
             self.message = ""
           except (OSError, ValueError) as exc:
+            picker["failed"] = ""  # gmap-43: a create failure clears the kept read failure.
             self.message = str(exc)
       elif key in (curses.KEY_BACKSPACE, 127, 8):
         picker["title"] = picker["title"][:-1]
       elif character.isprintable():
         picker["title"] += character
     elif picker["step"] == "record" and key == ord(keys["create"]):
-      picker.update(step="title", title="")
+      picker.update(step="title", title="", failed="")  # Leaving the record step: the read is over.
       self.message = ""
     elif picker["step"] == "harness":
       if key == ord(keys["warmup"]):
         self.toggle_warmup()
+      elif key == ord(keys["view"]):
+        self.read(picker["record"])  # Read before choosing: no label write, no launch.
       else:
         harness = self.harness_keys.get(key)
         if harness:
@@ -1700,14 +2177,14 @@ class Sidebar:
           # FR 18: the record step shows loading… until the read completes.
           job = self.runner.submit(tracker.candidates, self.root, choice["label"])
           picker.update(
-            step="record", topic=choice, records=[], filter="", index=0, loading=job
+            step="record", topic=choice, records=[], filter="", index=0, loading=job, failed=""
           )
           self.message = ""
         elif picker["step"] == "topic":
           try:
             records = tracker.candidates(self.root, choice["label"])
             picker.update(
-              step="record", topic=choice, records=records, filter="", index=0
+              step="record", topic=choice, records=records, filter="", index=0, failed=""
             )
             self.message = ""
           except (OSError, ValueError) as exc:
@@ -1729,11 +2206,56 @@ class Sidebar:
   def toggle_warmup(self):
     """FR 31: flip this run's warmup; the title line and Keys overlay follow."""
     self.warmup = not self.warmup
-    self.key_lines = keys_lines(self.key_map, self.registry, self.warmup)
+    self.key_lines = keys_lines(self.key_map, self.registry, self.warmup,
+                                version=(getattr(self, "update_start", None) or {}).get("version"))
 
-  def click(self, y):
+  def wheel_card(self):
+    """gmap-32: the wheel on the selected row cycles the bead card: fallback
+    details -> card -> fallback (the viewer's own q closes a card too).  True
+    when it toggled, False when the row shows a live session (then the wheel
+    stays the list scroll).  Reuses read and show: no new tracker or tmux read."""
+    row = self.selected()
+    if row is None or not row["record"].get("id"):
+      return False
+    if row["session"] and row["state"] != sessions.UNKNOWN:
+      return False  # A live session keeps the pane and the wheel.
+    if getattr(self, "_bead_view", None) is not None:
+      self._bead_view = None  # The card shows: show() puts the fallback details back.
+      self.show()
+    else:
+      self.read()
+    return True
+
+  def mouse(self, row_y, state, x=0):
+    """One mouse event: the wheel scrolls, a left press or click selects."""
+    if state & (curses.BUTTON4_PRESSED | wheel_down()):
+      step = curses.KEY_UP if state & curses.BUTTON4_PRESSED else curses.KEY_DOWN
+      if self.agent_choice is not None:
+        self.agent_key(step)
+      elif self.picker is not None:
+        self.picker_key(step)
+      elif self.keys:
+        pass  # The keys panel has no scrollable list.
+      elif row_y >= 1 and self.top + row_y - 1 == self.index and self.wheel_card():
+        pass  # gmap-32: the wheel on the selected session-less row cycles its card.
+      else:
+        self.wheel(-1 if step == curses.KEY_UP else 1)
+    elif state & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED):
+      self.keys = False
+      if self.agent_choice is not None:
+        self.agent_click(row_y)
+      elif self.picker is not None:
+        self.picker_click(row_y)
+      else:
+        self.click(row_y, x)
+
+  def click(self, y, x=0):
     if y >= 1:
       self.select(self.top + y - 1)
+      if x == TOPIC_CELLS - 1 and self.index == self.top + y - 1:  # The ▸ / ▾.
+        row = self.selected()
+        if row.get("children") and not row.get("child"):
+          self.expand(row["record"]["id"] not in getattr(self, "expanded", ()))
 
   def picker_click(self, y):
     """Select and confirm the picker choice at screen row y."""
@@ -1784,12 +2306,15 @@ class Sidebar:
       if self.agent_choice
       else self.picker_help[self.picker["step"]]
       if self.picker
-      else [self.help]
+      else [f"{getattr(self, 'key_map', harnesses.ACTIONS)['search']}{self.query}▏ Enter keep  Esc clear"]
+      if getattr(self, "searching", False)
+      else self.help
     )
     # Reserve the title, message/error lines and every footer line.
     body = max(height - len(footer) - 3, 0)
-    if self.follow:
-      self.top = max(0, (self.index or 0) - body + 1)
+    if self.follow:  # Scroll only as far as the selection needs to be seen.
+      index = self.index or 0
+      self.top = min(max(self.top, index - body + 1), index)
     self.top = min(max(self.top, 0), max(0, len(self.rows) - body))
     # Row 0 is the title; record rows start immediately below it.
     first = 1
@@ -1803,10 +2328,15 @@ class Sidebar:
     if not (self.agent_choice or self.picker):
       # FR 31: the title ends with the warmup toggle's effective key and state.
       keys = getattr(self, "key_map", harnesses.ACTIONS)
-      title = ("Galaxy Map: " + ("active" if self.active else "all")
+      view = "active" if self.active else "open" if getattr(self, "ledger", False) else "show"
+      title = ("Galaxy Map: " + view
                + warmup_suffix(keys, getattr(self, "warmup", True)))
+      if getattr(self, "query", "") and not getattr(self, "searching", False):
+        title += f" · {keys['search']}{self.query}"
       # FR 5: the update hint follows the warmup segment on the main title.
-      if getattr(self, "update_installed", False) or getattr(self, "update_origin", False):
+      if (getattr(self, "update_installed", False)
+          or getattr(self, "update_origin", False)
+          or getattr(self, "update_index", False)):
         title += update_suffix(keys)
       put(0, title, curses.A_BOLD)
     if self.agent_choice:
@@ -1878,11 +2408,16 @@ class Sidebar:
           id_width,
           width - 1,
           self.top + y - first == self.index,
+          self.top + y - first in getattr(self, "_tails", ()),
+          None if row.get("child") or not row.get("children")
+          else row["record"]["id"] in getattr(self, "expanded", ()),
         )
     if not (self.keys or self.picker or self.agent_choice or self.error) and not any(
       row["record"] for row in self.rows
     ):
-      empty = "No active work. a shows all" if self.active else tracker.NONE_SELECTED
+      empty = ("No active work. a: show / open" if self.active else tracker.NONE_SELECTED)
+      if getattr(self, "query", ""):
+        empty = f'No match for "{self.query}". Esc clears' + (", a: show / open" if self.active else "")
       for y, line in enumerate(textwrap.wrap(empty, max(width - 1, 1)), len(drawn) + 1):
         if y >= height - 2:
           break
@@ -1894,7 +2429,7 @@ class Sidebar:
         )
       except curses.error:
         pass
-    if self.message and self.message == getattr(self, "failure", ""):
+    if self.message and getattr(self, "failed", False):
       palette.draw(screen, height - len(footer) - 2, [(self.message, "error")])
     else:
       put(height - len(footer) - 2, self.message)
@@ -1988,32 +2523,23 @@ class Sidebar:
         continue
       if code == curses.KEY_MOUSE:
         # Read the event before picker_key: wheel-up (0x10000) would feed \x10 as filter text.
-        try:
-          _, _, row_y, _, state = curses.getmouse()
-        except curses.error:
-          continue
-        if state & (curses.BUTTON4_PRESSED | wheel_down()):
-          step = curses.KEY_UP if state & curses.BUTTON4_PRESSED else curses.KEY_DOWN
-          if self.agent_choice is not None:
-            self.agent_key(step)
-          elif self.picker is not None:
-            self.picker_key(step)
-          elif self.keys:
-            pass  # The keys panel has no scrollable list.
-          else:
-            self.wheel(-1 if step == curses.KEY_UP else 1)
-        elif state & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED):
-          self.keys = False
-          if self.agent_choice is not None:
-            self.agent_click(row_y)
-          elif self.picker is not None:
-            self.picker_click(row_y)
-          else:
-            self.click(row_y)
+        # One KEY_MOUSE can stand for several queued events (a click's press and
+        # release arrive in one read): take them all, or the rest wait for the
+        # next input and a click acts one click late.
+        events = []
+        for _ in range(16):  # ncurses queues at most 16 (EV_MAX).
+          try:
+            events.append(curses.getmouse())
+          except curses.error:
+            break
+        for _, x, row_y, _, state in events:
+          self.mouse(row_y, state, x)
         continue
       if self.agent_choice is not None and self.agent_key(code):
         continue
       if self.picker_key(key):
+        continue
+      if self.search_key(code, key if isinstance(key, str) else chr(key) if 32 <= key < 127 else ""):
         continue
       key = code
       if key == ord(keys["quit"]):
@@ -2026,14 +2552,32 @@ class Sidebar:
         self.toggle_keys()
       elif key == 27:
         self.keys = False
+        if getattr(self, "query", ""):  # Esc also drops a kept search.
+          self.query = ""
+          self.filter_rows(self.selected())
       elif key in actions:
         # FR 16/21: registry and key warnings stay until a refresh has none.
         self.message = "; ".join(getattr(self, "harness_warnings", ()))
         self.keys = False
         actions[key]()
       elif key == curses.KEY_RESIZE and os.environ.get("TMUX_PANE"):
+        pane = os.environ["TMUX_PANE"]
         try:  # gmap-47: a failed resize keeps the loop; the next resize retries.
-          sessions.tmux("resize-pane", "-t", os.environ["TMUX_PANE"], "-x", str(WIDTH))
+          try:
+            # A divider drag redistributes width between the panes without
+            # changing the window width; adopt the new pane width so the drag
+            # sticks. A terminal/window resize changes the window width: keep the
+            # user's pane_width across it instead. window_width (unlike
+            # client_width) is always set, even with no client attached.
+            win, width = map(int, sessions.tmux(
+              "display-message", "-p", "-t", pane, "#{window_width} #{pane_width}"
+            ).split())
+            if win == self._window_cols and width != self.pane_width:
+              self.pane_width = width
+            self._window_cols = win
+          except ValueError:
+            pass  # No readable size: fall back to re-pinning the known width.
+          sessions.tmux("resize-pane", "-t", pane, "-x", str(self.pane_width))
         except ValueError as exc:
           self.message = str(exc)
 

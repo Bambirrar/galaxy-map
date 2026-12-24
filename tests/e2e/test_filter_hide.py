@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from tests.fixtures import Fixture
+from tests.fixtures import Fixture, back_to_sidebar
 from tests.e2e import test_spectre_choice as terminal
 from gmap import sessions
 
@@ -85,11 +85,11 @@ class ActiveFilterJourneys(Fixture):
         for title, glyph in (("Current A", "▶"), ("Current B", "?"), ("Ended D", "■")):
             self.assertTrue(any(title in line and glyph in line for line in text.splitlines()), title)
         os.write(fd, b"a")
-        self.assert_view("all", (*active, "Unstarted E"), ("Hidden idea",))
-        os.write(fd, b"a")
+        self.assert_view("show", (*active, "Unstarted E"), ("Hidden idea",))
+        os.write(fd, b"aa")  # all -> open -> active
         self.assert_view("active", active, hidden)
         os.write(fd, b"a")
-        self.assert_view("all", (*active, "Unstarted E"), ("Hidden idea",))
+        self.assert_view("show", (*active, "Unstarted E"), ("Hidden idea",))
         os.write(fd, b"q")
         self.exited(pid)
         reopened, new_fd = self.pty()
@@ -104,11 +104,11 @@ class ActiveFilterJourneys(Fixture):
     def test_j2_empty_active_picker_launch_survives_filtered_refresh(self):
         before = json.loads((self.root / "data.json").read_text())
         pid, fd = self.pty()
-        self.assert_view("active", ("No active work. a shows all",),
+        self.assert_view("active", ("No active work. a: show / open",),
                          ("Current A", "Current B", "Hidden idea"))
         # Refresh leaves selected Not started records hidden; picker remains usable.
         os.write(fd, b"r")
-        self.assert_view("active", ("No active work. a shows all",), ("Current A",))
+        self.assert_view("active", ("No active work. a: show / open",), ("Current A",))
         os.write(fd, b"n")
         self.state("New: topic")
         os.write(fd, b"\r")
@@ -124,6 +124,7 @@ class ActiveFilterJourneys(Fixture):
             return work if work and work["state"] == "Alive" else None
         work = self.until(started, "filtered record launches after selection refresh")
         self.wait_output(work, "NATIVE")
+        back_to_sidebar(self.root)
         self.assertEqual(work["harness"], "claude")
         self.assertIn(str(self.root / "a"), sessions.output(work).replace("\n", ""))  # Long paths wrap.
         self.assert_view("active", ("Hidden idea",), ("Current A", "Current B"))

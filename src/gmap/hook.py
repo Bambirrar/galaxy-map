@@ -20,6 +20,7 @@ EVENTS = {
 }
 ASK_TOOLS = ("AskUserQuestion", "ask_user_question")
 AGENT_TASK_TYPES = ("subagent", "workflow", "teammate")
+WAIT_TASK_TYPES = ("shell", "monitor")  # The turn ended; these wake the session later.
 
 
 def value(event, payload):
@@ -33,8 +34,27 @@ def value(event, payload):
       isinstance(task, dict) and task.get("type") in AGENT_TASK_TYPES for task in tasks
     ):
       return "running"
+    if asks(payload.get("last_assistant_message")):
+      return "question"
+    if isinstance(tasks, list) and any(
+      isinstance(task, dict) and task.get("type") in WAIT_TASK_TYPES for task in tasks
+    ):
+      return "waiting"
     return "idle"
   return EVENTS.get(event)
+
+
+def asks(message):
+  """A turn that ends by asking the user: the message's last paragraph passes
+  the same short-question test as screen detection (FR 29).  Trailing
+  Markdown emphasis (`**Proceed?**`) is ignored.  Pure."""
+  if not isinstance(message, str):
+    return False
+  paragraphs = [p for p in message.strip().split("\n\n") if p.strip()]
+  if not paragraphs:
+    return False
+  block = [line.rstrip().rstrip("*_`").rstrip() for line in paragraphs[-1].splitlines() if line.strip()]
+  return sessions.question_block(block)
 
 
 def emit(event, stdin_text, environ):

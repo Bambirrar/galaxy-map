@@ -3,7 +3,7 @@
 Real installed entry point in a private PTY on a private tmux socket; only `bd`
 is substituted.  The substitute is rooted (it answers only --readonly calls on
 <root>/.beads) and logs every call's start and end.  A topic's candidate read
-(`bd list ... --status ...`) sleeps while <root>/slow holds a number of
+(`bd list ... --status ... --sort ...`) sleeps while <root>/slow holds a number of
 seconds and fails while <root>/fail exists, so a read is provably pending
 while it has a start record and no end record.
 
@@ -13,6 +13,7 @@ a failing candidate read shows its error; Esc while loading returns to the
 topic list and a second Esc closes the picker, and the abandoned topic's
 records never appear.  B3a and B10 belong to the unit layer.
 """
+from tests.timing import TIMING_SCALE  # noqa: E402
 import fcntl
 import json
 import os
@@ -28,14 +29,14 @@ import warnings
 from tests.fixtures import Fixture
 from gmap import sessions
 
-REDRAW = 0.200  # J10 bound, seconds
+REDRAW = 0.200 * TIMING_SCALE  # J10 bound, seconds
 READ = 3  # The spec's slow substitute read, seconds
 LOADING = "loading…"
 
 TRACKER = r'''import json, os, pathlib, sys, time
 root = pathlib.Path.cwd()
 argv = sys.argv[1:]
-candidate = "list" in argv and "--status" in argv
+candidate = "list" in argv and "--sort" in argv
 def log(event):
     with (root / "calls.jsonl").open("a") as out:
         out.write(json.dumps(dict(event=event, pid=os.getpid(), argv=argv,
@@ -56,8 +57,8 @@ if "context" in argv:
 elif "wisp" in argv:
     print(json.dumps(dict(wisps=[])))
 elif "list" in argv:
-    label = argv[argv.index("--label") + 1]
-    print(json.dumps([r for r in records if label in r["labels"]]))
+    label = argv[argv.index("--label") + 1] if "--label" in argv else None  # None: the children read.
+    print(json.dumps([r for r in records if label is None or label in r["labels"]]))
 else:
     print("unexpected tracker command", file=sys.stderr)
     sys.exit(5)

@@ -31,9 +31,30 @@ def pin_config_home():
     os.environ["XDG_CONFIG_HOME"] = str(FIXTURE_CONFIG_HOME)
 
 
+def back_to_sidebar(root, timeout=8):
+    """A start moves the focus to its session (as a user sees it): wait for
+    that, then select the sidebar again, as Ctrl-b ; does, so the next keys
+    written to the frontend reach the sidebar."""
+    deadline = time.monotonic() + timeout
+    frontend = "=" + sessions.identity(root, "\0sidebar")
+    while time.monotonic() < deadline:
+        rows = [r.split("\t") for r in sessions.tmux(
+            "list-panes", "-s", "-t", frontend, "-F",
+            "#{pane_id}\t#{pane_active}\t#{window_active}\t#{pane_start_command}").splitlines()]
+        sidebar = next(r for r in rows if "gmap.sidebar" in r[3])
+        if any(r[1] == r[2] == "1" and r is not sidebar for r in rows):
+            sessions.tmux("select-pane", "-t", sidebar[0])
+            return
+        time.sleep(.04)
+    raise AssertionError("the started session never took the focus")
+
+
 class Fixture(TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="gmap-test-", dir=os.path.realpath(tempfile.gettempdir()))
+        # ignore_cleanup_errors: a pane process killed by kill-server can still be
+        # writing under root while the directory is removed.
+        self.temp = tempfile.TemporaryDirectory(prefix="gmap-test-", dir=os.path.realpath(tempfile.gettempdir()),
+                                                ignore_cleanup_errors=True)
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name) / "root"
         self.root.mkdir()
@@ -106,7 +127,12 @@ if (data.get("fail") or ("update" in sys.argv and data.get("fail_update"))
 if "context" in sys.argv:
     print(json.dumps(dict(beads_dir=data.get("context", str(root / ".beads")), is_redirected=False)))
 elif "wisp" in sys.argv: print(json.dumps(dict(wisps=[dict(id=w["id"]) for w in data["wisps"]])))
-elif "show" in sys.argv: print(json.dumps([w for w in data["wisps"] if w["id"] == sys.argv[-1]]))
+elif "comments" in sys.argv:
+    print(json.dumps(data.get("comments", {}).get(sys.argv[sys.argv.index("comments") + 1], [])))
+elif "history" in sys.argv:
+    print(json.dumps(data.get("history", {}).get(sys.argv[sys.argv.index("history") + 1], [])))
+elif "show" in sys.argv:
+    print(json.dumps([r for r in data["wisps"] + data["records"] if r["id"] == sys.argv[-1]][:1]))
 elif "create" in sys.argv:
     title = sys.argv[sys.argv.index("create") + 1]
     labels = sys.argv[sys.argv.index("-l") + 1].split(",")
@@ -139,7 +165,12 @@ else:
         records = [r for r in records if r.get("issue_type") not in excluded]
     if "--status" in sys.argv:
         statuses = sys.argv[sys.argv.index("--status") + 1].split(",")
-        records = [r for r in records if r["status"] in statuses]
+        records = [r for r in records if r.get("status") in statuses
+                   or any(key not in r for key in ("id", "title", "status"))]
+    if "--id" in sys.argv:
+        ids = sys.argv[sys.argv.index("--id") + 1].split(",")
+        records = [r for r in records if r.get("id") in ids
+                   or any(key not in r for key in ("id", "title", "status"))]
     if "--sort" in sys.argv:
         records = sorted(records, key=lambda r: r.get("updated_at", ""), reverse=True)
     print(json.dumps(records))

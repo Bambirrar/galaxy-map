@@ -1,14 +1,32 @@
 # Galaxy Map
 
-Selected live Beads work and persistent native Claude Code, Codex or Spectre terminals.
-Run on the tracker host from a root containing a real .beads directory.
+A terminal cockpit for running several coding agents at once, Claude Code, Codex, [Hermes Agent](https://github.com/NousResearch/hermes-agent) or any other terminal agent, each bound to a task in your [Beads](https://github.com/gastownhall/beads) tracker.
 
-Like bd, gmap uses `BEADS_DIR` as the Beads client directory when it is set and non-empty, and the root's own `.beads` otherwise. It must be a real directory, not a symlink. gmap passes it to bd as `--db` and verifies bd reports it as the effective directory; no other `BEADS_*` or `BD_*` variable reaches bd. `BEADS_DIR` applies to every root, as it does for bd.
+`gmap` opens a tmux session with a sidebar listing the work you picked. Each row is a bead; selecting it shows that bead's own agent terminal on the right, so you can switch between agents in one keystroke while the others keep running. The sidebar shows which agents are working, idle, waiting or asking you something.
+
+It is for people who already use Beads and run more than one agent session in parallel. Galaxy Map never runs tasks for you: it starts native terminals, shows their state and leaves the work to you and the agent.
+
+![Galaxy Map: the work list on the left, a live Claude Code session for the selected bead on the right](https://raw.githubusercontent.com/terminus-labs-ai/galaxy-map/main/docs/screenshot.png)
+
+## Quickstart
+
+Requires Python 3.12+, [Beads](https://github.com/gastownhall/beads) (`bd`), tmux, [uv](https://docs.astral.sh/uv/) and at least one agent CLI (`claude`, `codex`, `hermes` or your own) on PATH. Linux and macOS. Claude Code, Codex and Spectre work out of the box; Hermes takes one config table ([Example: Hermes Agent](#example-hermes-agent)).
+
+~~~bash
+uv tool install galaxy-map   # or: pipx install galaxy-map
+cd <your-tracker-root>   # the folder that holds .beads
+gmap
+~~~
+
+Install it as a tool rather than through `uvx`: the activity hooks store gmap's path, and a `uvx` path breaks when uv prunes its cache (see [Activity hooks](#activity-hooks)). To upgrade, run `uv tool upgrade galaxy-map`.
 
 ## Setup
 
-Requires Python 3.12+, Beads, tmux and the installed native harnesses on PATH.
-For Spectre, sr2-spectre must be on PATH.
+Run gmap on the tracker host from a root containing a real .beads directory.
+
+Like bd, gmap uses `BEADS_DIR` as the Beads client directory when it is set and non-empty, and the root's own `.beads` otherwise. It must be a real directory, not a symlink. gmap passes it to bd as `--db` and verifies bd reports it as the effective directory; no other `BEADS_*` or `BD_*` variable reaches bd. `BEADS_DIR` applies to every root, as it does for bd.
+
+For development, install from a clone instead:
 
 ~~~bash
 python3 -m venv .venv
@@ -32,6 +50,25 @@ it never changes status, assignee,
 closure or other labels on existing records.
 Duplicate or conflicting mappings are Unfiled and cannot launch. Symlinks and
 nested tracker roots are excluded; invalid manifests produce warnings.
+
+## Agent skill
+
+`skills/galaxy-map-ops` teaches a coding agent to use gmap: start and check sessions, emit `gmap://start/` launch links, and dispatch a new session from a request such as "fire a new gmap session for ...".
+
+Claude Code (as a plugin from this repository's marketplace):
+
+~~~text
+/plugin install galaxy-map --marketplace terminus-labs-ai/galaxy-map
+~~~
+
+On older Claude Code versions, run `/plugin marketplace add terminus-labs-ai/galaxy-map`, then `/plugin install galaxy-map@galaxy-map`.
+
+Codex or any other harness that reads Agent Skills folders: copy the folder into its skills directory, for example:
+
+~~~bash
+git clone --depth 1 https://github.com/terminus-labs-ai/galaxy-map.git /tmp/galaxy-map
+cp -r /tmp/galaxy-map/skills/galaxy-map-ops ~/.codex/skills/
+~~~
 
 ## Commands
 
@@ -79,6 +116,13 @@ On Linux, start runs the harness in a systemd user scope (systemd-run must be
 on PATH) capped by `memory_max` (default 6G) and `memory_swap_max` (default 0)
 under `[scope]` in `~/.config/gmap/config.toml`, read fresh on each start;
 close stops that scope after killing the tmux session.
+systemd-run and systemctl get the user bus spelled out (`XDG_RUNTIME_DIR`, default
+`/run/user/<uid>`, and `DBUS_SESSION_BUS_ADDRESS`, default `unix:path=<that dir>/bus`;
+values already set win), so gmap also starts work when it runs outside a login
+session: from a system service, a web terminal, or a tmux server one of those
+started. That directory exists only while the user is logged in or has
+lingering enabled (`loginctl enable-linger <user>`); without it every start fails
+with `Failed to connect to user scope bus`.
 `[scope]` limits apply on Linux only: on macOS, start never reads `[scope]`
 and runs the harness directly with `GMAP_SESSION=<session name>` set.
 On macOS, close reads the pane's descendants (`ps -axo pid=,ppid=`) and the
@@ -105,8 +149,9 @@ keep running. Starts use the same operations as gmap start.
 
 Each fresh sidebar starts in active mode, showing only Alive, Exited and Unknown
 sessions. Press a to toggle all selected work; the header shows active or all.
-All mode omits closed work without a session.
-The choice is not persisted. An empty active list shows `No active work. a shows all`;
+All mode omits closed work without a session. The refresh reads skip closed
+records too, except selected ones that still have a session in this root.
+The choice is not persisted. An empty active list shows `No active work. a: show / open`;
 n still opens the picker and launches work from that empty list.
 
 The sidebar shows a flat work list across topics. Each row has a ten-cell gray
@@ -124,10 +169,12 @@ below the live rows. gmap never writes the label: Diego sets it with `bd update
 remains in the list.
 
 Session icons: ▶ Running (green), □ Idle (yellow), ! Question (red),
-■ Exited (yellow),
+⧗ Waiting (cyan: the turn ended with only shells or monitors in the background), ■ Exited (yellow),
 · Not started (gray), ? Unknown (red). Bead icons: ○ open, ◐ in_progress
 (cyan), ● blocked (red),
 ‖ deferred (gray), ✓ closed (gray), ▪ pinned, ◇ hooked (cyan), - other (gray).
+A ⚑ in the row's first cell marks priority: red P0, yellow P1 (⚐ on a
+monochrome terminal); P2 and below leave it blank.
 Gray uses color 8 on terminals with at least 16 colors, otherwise dim text.
 Monochrome terminals retain the glyphs, bold titles and reverse selection.
 Shortcut keys are green when colors are available. Press ? for the keys panel
@@ -136,14 +183,17 @@ and icon legend.
 | Key (sidebar focused) | Action |
 |---|---|
 | Up/Down or k/j, mouse click | Select a record and show its terminal |
-| Mouse wheel | Scroll the sidebar list and the agent window |
+| Mouse wheel | Scroll the sidebar list and the agent window; on the selected row without a session in the right pane, open and close that bead's card |
 | Enter | Focus the native terminal |
-| c / x / s | Start Claude / Codex, or choose a Spectre agent |
+| c / x / s | Start Claude / Codex, or choose a Spectre agent; the session takes the focus (not while a paste briefing is pending) |
 | n | Pick a topic and work record, then a harness |
 | w | Toggle the warmup briefing for this sidebar run (the title shows `w Warmup: ON` or `OFF`) |
 | r | Refresh the tracker and manifests |
-| a | Toggle active sessions / all selected work |
+| a | Cycle active sessions → show (all gmap:show work) → open: first-level open beads of the whole ledger (children of a root such as an area epic, and lone beads; no roots, no subtasks), grouped by topic (named once per group, unfiled last), then by status (in progress, blocked, open, deferred), then by ID |
 | h | Hide the selected row unless its session is Alive |
+| v | Read the selected bead in the right pane (no session) |
+| / | Search by id or title across the whole ledger; Enter keeps the filter, Esc clears it |
+| → / ← | Show or hide the selected bead's children (one level) under it: a row with children shows ▸ in the topic column's last cell, ▾ when open. Only non-closed children list, sorted by status, then ID; a child with a session shows its state. ← from a child closes its parent's list |
 | Ctrl-d | Close the selected row's tmux session after a y confirmation |
 | ? | Toggle the keys panel and icon legend |
 | q | Detach this frontend client and quit its sidebar |
@@ -156,13 +206,26 @@ failed reconciliation keeps the previous rows and shows the error, as a failed
 Refresh does. While the topic picker, agent chooser, keys panel or close prompt
 is open, automatic results are held and applied when it closes.
 
+Beads also change outside the sidebar: an agent closes its bead, an intake
+triages one, you edit one in a shell. So the tracker is also re-read whenever
+a session's turn ends, that is, a live session whose activity was running
+turns idle or question, or exits; the `Stop` hook in
+[Activity hooks](#activity-hooks) is what reports a turn's end. To also catch
+changes made outside sessions, set `tracker_seconds` under `[sidebar]` (for
+example 30) for a background re-read on that cadence; it is off by default.
+
 When a newer gmap is available, the main title ends with
 ` · Update: <quit key>, gmap` after the warmup segment — quit the sidebar and
 run `gmap` to pick it up. The sidebar records its running build at startup,
 compares it each `reconcile_seconds` with the build the `gmap` on PATH runs,
-and for a git install asks the repository's origin every 15 minutes on a
-background thread. Development runs (an editable install, the test suite)
-never check, a failed check stays silent, and gmap never restarts itself.
+and also contacts servers on its own: for a git install it asks the
+repository's origin, and for an index (PyPI) install it asks pypi.org for the
+newest release — each `update_check_seconds` (default 900 seconds) on a
+background thread. Set `update_check_seconds` under `[sidebar]` to change
+that cadence, or `0` to stop both network calls; the local installed check
+keeps running either way. Development runs (an editable install, the test
+suite) never check, a failed check stays silent, and gmap never restarts
+itself.
 
 Press h to remove only gmap:show from a Not started, Exited or Unknown row.
 The row leaves the list at once and the write runs in the background; writes
@@ -172,6 +235,39 @@ returns and the error shows in red (after the picker, keys panel or close
 prompt closes, when one is open). Hiding leaves native sessions, panes,
 processes and history intact. Select the bead again through the picker to
 restore its row.
+
+The bead's card is what the right pane shows for a row without a session: a
+band colored by status (id, status, priority, type, area, age), a box with the
+title, author, assignee, parent, last update, tags and the latest comment, a
+line saying there is no agent session and which keys start one, then the
+description (and close reason), notes, the conversation (each comment with
+its author and time) and a timeline of tracker events from `bd history
+--events`, grouped by minute and actor, with gmap's own labels left out. The
+card is read by `python -m gmap.card` from `bd show`, `bd comments` and `bd
+history`, rooted and read-only like every other tracker read, in the pane's
+process (the sidebar itself reads nothing), and shown in `less` (`less` must
+be on PATH) with mouse-wheel scrolling.
+
+Press v to focus the card: arrows, PgUp/PgDn, `/` search and the wheel work at
+once, and its prompt line says so. q (or Esc Esc, where `less` supports
+`--lesskey-content`) closes it and returns focus to the sidebar. The mouse wheel
+opens and closes the card too: a wheel event over the selected row while the
+pane shows its fallback details opens the card, and a wheel event over that same
+row while the card shows closes it and puts the details back; a wheel over the
+card itself stays `less`'s scrolling, and a row whose session is in the pane
+keeps the wheel for the list. On a row with
+a session, v shows the card in place of the terminal, its line names the
+session's agent and state (`Claude session: Idle`), and q puts the terminal
+back. Reading starts no session, writes no label and changes nothing in the
+tracker. A read stays while that row stays selected (refreshes keep it) and
+gives way when you select another row or start a harness; Enter refocuses it.
+In the picker's harness step, v reads the chosen record before you decide to
+launch it: q returns to that step, where c or x launches it, and Esc out of the
+step closes the read.
+
+The open view and a search also list beads without `gmap:show` (read once on
+entering them, then on every refresh while they last). c or x on such a row
+adds `gmap:show` and launches, as the picker does; v reads it without either.
 
 Press Ctrl-d on a row with a session to close it. The footer asks
 `Close session for <work_id> · "<title>"?` (a long title ends in …) above
@@ -219,7 +315,9 @@ and prints the record's list line.
 In the record list, press + to enter a title. All printable characters, including
 q, are title text. Backspace edits it; Enter creates
 a durable task (assigned per [tracker] assignee, unassigned by default) with the topic label, gmap:show and gmap:session,
-then offers the harness keys. Esc or an empty title returns without creating.
+then offers the harness keys. During the tracker migration, a `topic:<name>`
+topic label also carries the matching `project:<name>` compatibility label on
+created records (already-present labels are never duplicated). Esc or an empty title returns without creating.
 The harness keys show at once while the create runs in the background; a
 harness chosen then shows a starting row that launches with the created ID once
 the create succeeds. Esc at the harness step launches nothing, and the create
@@ -232,7 +330,7 @@ keeps the same bead ID distinct across vault roots; tmux-unsafe ID characters
 are percent-encoded. Existing owned sessions remain discoverable through their
 pane ownership labels. Internal frontend and lock identities retain their names.
 
-The right pane shows the selected work's session when it has one. When it has none (or its session state is Unknown), the pane shows that bead's details instead: ID, title, status, assignee and a notes summary (the latest notes paragraph, cut to 300 characters), followed by the start hint. The details come from the records the sidebar already holds, so selecting work reads nothing extra from the tracker; they follow the selection, not the mouse pointer.
+The right pane shows the selected work's session when it has one. When it has none (or its session state is Unknown), the pane shows that bead's card (above). The pane's fallback, run when the card is closed with q or `less` is missing, is the plain details from the records the sidebar already holds: ID, title, status, opened and updated times, assignee and a notes summary (the latest notes paragraph, cut to 300 characters), followed by the start hint. The pane follows the selection, not the mouse pointer.
 
 From the native terminal, return to the sidebar with the native tmux keys
 Ctrl-b then ; (last pane), Ctrl-b then an arrow key, or a mouse click on the
@@ -299,7 +397,7 @@ Each `[harness.<name>]` table may set these fields:
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `key` | single printable character | new harnesses | The sidebar key that starts this harness. Preset defaults: `c` (claude), `x` (codex), `s` (spectre). |
-| `command` | non-empty list of strings | new harnesses | The argv to launch. Supports `{work_id}` and `{agent}` placeholders. Preset defaults: `["claude"]`, `["codex"]`, `["sr2-spectre", "--agent", "{agent}", "--session-id", "{work_id}"]`. |
+| `command` | non-empty list of strings | new harnesses | The argv to launch. Supports `{work_id}`, `{session_id}` and `{agent}` placeholders. `{session_id}` is the bead ID, or for a `gmap:pinned` dispatch-slot bead the bead ID plus a per-launch suffix, so each launch gets a fresh harness session. Preset defaults: `["claude"]`, `["codex"]`, `["sr2-spectre", "--agent", "{agent}", "--session-id", "{session_id}"]`. |
 | `label` | non-empty string | no | Display name in the sidebar. Defaults to the harness name with its first letter capitalized. Preset defaults: `Claude`, `Codex`, `Spectre`. |
 | `agents` | `"sr2"` | no | Enables the agent chooser and `{agent}` substitution. Only value: `"sr2"` (discovers agents from `$SR2_HOME/agents`). Preset default: `None` except Spectre (`"sr2"`). |
 | `idle` | regex string | no | The waiting-for-input pattern. When it matches the screen or its bottom non-blank line, the session shows Idle. Without it, the session stays Running. |
@@ -323,6 +421,31 @@ inject = "argv"
 
 This gives Devin the key `d` and the command `devin --`. With `inject = "argv"`, a fresh start appends the [warmup briefing](#warmup-briefing) (and a [launch link](#launch-links)'s prompt) as the final argument, after the trailing `"--"`, so it becomes Devin's initial prompt. The `idle` pattern matches when the screen's bottom line is the Devin prompt. Until you tune `idle` against your live panes, Devin rows always show Running (the default when no `idle` is set or the pattern never matches).
 
+### Example: Hermes Agent
+
+[Hermes Agent](https://github.com/NousResearch/hermes-agent) has no built-in preset, so add one table to `~/.config/gmap/config.toml`:
+
+~~~toml
+[harness.hermes]
+key = "e"
+command = ["hermes"]
+~~~
+
+That is enough: press `e` on a row to start Hermes on that bead, or run `gmap start <work-id> --harness hermes`. Without an `idle` pattern, Hermes rows always show Running.
+
+To get Idle and Question states and a warmup briefing, add a prompt pattern and paste injection. Hermes's `-q` flag runs one query and exits, so the briefing is pasted into the interactive session instead of passed as an argument:
+
+~~~toml
+[harness.hermes]
+key = "e"
+label = "Hermes"
+command = ["hermes"]
+idle = "^> ?$"      # Hermes's input line; check it against your own pane
+inject = "paste"    # needs the idle pattern above
+~~~
+
+The `idle` value is a starting point taken from Hermes's documented layout, not tested against every Hermes version or theme. If rows stay Running while Hermes waits for you, open the pane, look at its bottom line and adjust the regex. To use `h` as the key instead, remap hide first (see [Key remapping](#key-remapping)).
+
 ### Key remapping
 
 The sidebar's single-character actions are remappable through a `[keys]` table
@@ -334,13 +457,15 @@ in the same config file:
 | `up` | `k` | Move selection up |
 | `refresh` | `r` | Refresh the tracker and manifests |
 | `new` | `n` | Open the picker |
-| `active` | `a` | Toggle active / all view |
+| `active` | `a` | Cycle active / show / open view |
 | `hide` | `h` | Hide the selected row |
 | `quit` | `q` | Quit the sidebar |
 | `help` | `?` | Toggle the keys panel |
 | `confirm` | `y` | Confirm the close prompt |
 | `create` | `+` | Create a new record |
 | `warmup` | `w` | Toggle the warmup briefing for this sidebar run |
+| `view` | `v` | Read the bead in the right pane |
+| `search` | `/` | Search the ledger by id or title |
 
 Arrows, Enter, Esc, Ctrl-d and the mouse are fixed and cannot be remapped.
 
@@ -352,8 +477,36 @@ hide = "H"
 
 [harness.hermes]
 key = "h"
-command = ["hermes"]
+command = ["hermes"]   # see Example: Hermes Agent for the full table
 ~~~
+
+### Quick start: `[quick.<name>]`
+
+A quick entry binds one key on the work list to "create a record here and
+start on it". The key creates a record in the entry's topic and starts the
+entry's harness on it, with warmup and the entry's prompt. The row shows at
+once, selected, and the session takes the focus, so the agent can ask its first
+question. Entries are named freely, and each needs its own key.
+
+~~~toml
+[quick.new]
+key = "+"                    # required; free on the work list (+ creates only inside the picker)
+topic = "inbox"              # required; folder with a .gmap.yaml, relative to the root
+harness = "claude"           # required; a configured harness without an agent roster
+label = "New"                # optional; Keys panel text (default: the name, capitalized)
+title = "New (describing…)"  # optional; the record's title until the agent rewrites it
+type = "task"                # optional; bd issue type
+assignee = "me"              # optional; default: [tracker] assignee, else unassigned
+labels = ["needs-triage"]    # optional; added to the topic label, gmap:show and gmap:session
+prompt = """
+Ask me what this is about, then rewrite the title and description.
+"""                          # optional; at most 4000 characters
+~~~
+
+The record gets the topic's label, `gmap:show`, `gmap:session` and `labels`.
+Something that sweeps the topic (a triage bot, say) can recognize records a
+session is still working on by `gmap:session`. An invalid entry, or one whose
+key is already bound to an action or a harness, is skipped with a warning.
 
 ### Action-wins clash rule
 
@@ -605,7 +758,7 @@ The file to edit is `~/.claude/settings.json`. Devin reads user-level hooks from
    gmap hooks
    ~~~
 
-   It prints a JSON object `{"hooks": {...}}` with entries for `SessionStart`, `UserPromptSubmit`, `PostToolUse`, `PostToolUseFailure`, `PermissionRequest`, `PreToolUse` (matcher `AskUserQuestion|ask_user_question`) and `Stop`. Every command holds the absolute, shell-quoted path of the gmap you ran; run `gmap hooks` again after moving your gmap install. It writes no file and works from any directory.
+   It prints a JSON object `{"hooks": {...}}` with entries for `SessionStart`, `UserPromptSubmit`, `PostToolUse`, `PostToolUseFailure`, `PermissionRequest`, `PreToolUse` (matcher `AskUserQuestion|ask_user_question`) and `Stop`. Every command holds the absolute, shell-quoted path of the gmap you ran; run `gmap hooks` again after moving your gmap install. It writes no file and works from any directory. Install gmap as a tool (`uv tool install galaxy-map`) rather than running it through `uvx`: a `uvx` gmap lives in uv's cache, and its path changes when the cache is pruned or the package is refreshed, which makes every hook fail silently. The tool's executable at `~/.local/bin/gmap` survives upgrades and cache prunes.
 
 2. Merge its output into `~/.claude/settings.json`, keeping any hooks you already have. If the file has no `"hooks"` key, add gmap's `"hooks"` object as it is. If it has one, add each gmap event entry to that event's list, next to your existing entries for that event; do not replace the lists.
 
@@ -621,8 +774,12 @@ The file to edit is `~/.claude/settings.json`. Devin reads user-level hooks from
 
 - Sessions started before installation keep screen-text detection until they are restarted: a harness reads its hooks when the session starts.
 - Codex and spctr are unaffected: they keep screen-text detection.
-- Esc: Claude runs no hook when you interrupt a turn with Esc, so the row stays Running (`▶`) until you send the next prompt.
+- A reported `Running` or `Question` never hides a dialog. Once per refresh, gmap captures that pane's visible screen and checks it against its harness's blocked-dialog signature (the same signature screen detection uses, so an approval prompt, a choice picker and an MCP elicitation or form all count): a match shows ✋ Blocked, sorted with Question, and the warmup paste guard keeps out of it. No match — and a screen it cannot read — keeps the reported value; the capture never turns a row into a guess.
+- A hook never reports Blocked, and hooks miss an MCP elicitation or form: only the screen check above can see one. A row reported `Idle` or `Waiting` is therefore not captured, so a dialog that appears on such a row shows once the next hook event makes it `Running` or `Question`.
+- Stop: a turn whose last message ends in a short question (its last paragraph: at most 3 lines and 240 characters, no code, ending in `?`; trailing Markdown emphasis is ignored) shows Question, the same rule screen detection uses; any other finished turn shows Idle. Claude passes that message as `last_assistant_message`.
+- Esc: Claude runs no hook when you interrupt a turn with Esc, so the row stays Running (`▶`) until you send the next prompt; if a dialog is on the screen meanwhile, the Blocked check above shows it.
 - A Claude row stays Running after its turn ends while background subagents are still working.
+- A Claude turn that ends with only background shells or monitors left (a build, a `tail`, a watch) shows Waiting (`⧗`): the session will wake by itself when they report, so it sorts with Running rather than Idle. A question at the end of the turn still shows Question.
 
 ### Removal
 

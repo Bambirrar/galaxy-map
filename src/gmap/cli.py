@@ -108,12 +108,15 @@ def main():
             root = links.resolve_root(link.alias)
             prompt = links.read_prompt(link)
             sessions.native_command(link.harness, {"id": link.bead}, link.agent)
-            links.check_session(root, link.bead)
             # FR 7: a sidebar holding the root's controller lock takes the
             # launch; otherwise (or once it quit) the launch is detached.
+            # FR 11: the existing-session check runs under the lock inside
+            # sessions.start(fresh_only=True); a pre-lock check here guards
+            # the label write below (FR 5: validation before effect).
             code = handoff(root, link, prompt)
             if code is not None:
                 return code
+            links.check_session(root, link.bead)
             args.work_id, args.harness, args.agent = link.bead, link.harness, link.agent
             args.no_warmup = False
         else:
@@ -150,12 +153,22 @@ def main():
         folder, reason = mapping.mapped(record, folders)
         if args.command in ("start", "launch"):
             session = sessions.start(root, record, folder, args.harness, args.agent,
-                                     warmup=not args.no_warmup, prompt=prompt)
+                                     warmup=not args.no_warmup, prompt=prompt,
+                                     fresh_only=(args.command == "launch"))
             paste = session.pop("paste", None)
             # Launch links FR 9, 14: launch's one result line carries "gmap: ".
             outcome = (f"gmap: started {record['id']} ({args.harness})"
                        if args.command == "launch" else session["state"])
-            print(mapping.text(f"{outcome}; open with: gmap open {record['id']}"), flush=True)
+            launch_warning = session.pop("launch_warning", None)
+            if args.command == "launch":
+                # FR 10 (gmap-130): the warning ends the launch's one result
+                # line, after the open-with hint (FR 14: the success-path
+                # stderr stays reserved for warmup warnings).
+                outcome += ("; open with: gmap open " + record["id"]
+                            + (f"; {launch_warning}" if launch_warning else ""))
+                print(mapping.text(outcome), flush=True)
+            else:
+                print(mapping.text(f"{outcome}; open with: gmap open {record['id']}"), flush=True)
             if paste:
                 # FR 30: gmap start waits out the paste budget before exiting.
                 for warning in sessions.paste_briefing(session["name"], **paste):

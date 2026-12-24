@@ -23,6 +23,7 @@ the starting row is removed and a red error shows) and B9a (q after choosing a
 harness while its write is pending completes the write and launches nothing).
 B6b, B7a, B8b and B10 belong to the unit layer.
 """
+from tests.timing import TIMING_SCALE  # noqa: E402
 import fcntl
 import json
 import os
@@ -36,10 +37,10 @@ import threading
 import time
 import warnings
 
-from tests.fixtures import Fixture
+from tests.fixtures import Fixture, back_to_sidebar
 from gmap import sessions
 
-REDRAW = 0.200  # The background-work frame bound (B1), seconds
+REDRAW = 0.200 * TIMING_SCALE  # The background-work frame bound (B1), seconds
 WRITE = 3  # The spec's slow substitute write, seconds
 DENIED = "picker write denied"
 STARTING = "starting…"
@@ -91,8 +92,8 @@ elif "wisp" in argv:
     print(json.dumps(dict(wisps=[])))
 elif "list" in argv:
     data = json.loads((root / "data.json").read_text())
-    label = argv[argv.index("--label") + 1]
-    records = [r for r in data["records"] if label in r["labels"]]
+    label = argv[argv.index("--label") + 1] if "--label" in argv else None  # None: the children read.
+    records = [r for r in data["records"] if label is None or label in r["labels"]]
     if "--status" in argv:
         records = [r for r in records if r["status"] in argv[argv.index("--status") + 1].split(",")]
     print(json.dumps(sorted(records, key=lambda r: r.get("updated_at", ""), reverse=True)))
@@ -344,6 +345,7 @@ class PickerWriteJourneys(Fixture):
         self.assertIn("gmap:show", self.labels("work-c"))
         self.until(lambda: self.showing("Hidden idea", absent=(STARTING,)), "the live row replaces it")
         self.assertEqual(sessions.inspect(self.root, "work-c")["state"], "Alive")
+        back_to_sidebar(self.root)
 
         # B6: a failing write launches nothing, removes the starting row, shows a red error.
         (self.root / "fail_write").write_text("")
@@ -386,6 +388,7 @@ class PickerWriteJourneys(Fixture):
                 session = self.until(lambda: sessions.inspect(self.root, "new-1"), "launched as new-1")
                 self.assertEqual(session["state"], "Alive")
                 self.until(lambda: self.showing(title, absent=(STARTING,)), "the live row replaces it")
+                back_to_sidebar(self.root)
             else:
                 self.until(lambda: self.showing(DENIED, absent=(title,)), "the starting row is removed",
                            timeout=WRITE + 3)

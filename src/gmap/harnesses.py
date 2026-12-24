@@ -3,10 +3,12 @@
 Plain functions over data (repo mandate: no plugin framework): the presets,
 `load()` reading the `[harness.*]` and `[keys]` tables of
 `sessions.config_path()` fresh with per-entry validation and warnings (FR 1-7,
-FR 20) and `argv()` substituting the `{work_id}` and `{agent}` placeholders
-(FR 10).  Nothing here touches tmux, PATH or the terminal."""
+FR 20) and `argv()` substituting the `{work_id}`, `{session_id}` and `{agent}`
+placeholders (FR 10).  Nothing here touches tmux, PATH or the terminal."""
 
 import re
+import secrets
+import time
 import tomllib
 
 from gmap import sessions
@@ -26,6 +28,8 @@ ACTIONS = {
   "confirm": "y",
   "create": "+",
   "warmup": "w",  # FR 31: the sidebar's warmup toggle.
+  "view": "v",  # Read the whole bead in the right pane, no session.
+  "search": "/",  # Filter the work list by id or title.
 }
 
 # FR 5: a harness name, and FR 12's session-tag rule, is lowercase ASCII
@@ -62,7 +66,7 @@ PRESETS = {
   "spectre": {
     "label": "Spectre",
     "key": "s",
-    "command": ("sr2-spectre", "--agent", "{agent}", "--session-id", "{work_id}"),
+    "command": ("sr2-spectre", "--agent", "{agent}", "--session-id", "{session_id}"),
     "agents": "sr2",
     "inject": "none",
   },
@@ -118,6 +122,75 @@ def load():
   keys = _resolve_keys(config.get("keys", {}), warnings)
   registry = _registry(config, keys, warnings)
   return keys, registry, warnings
+
+
+# [quick.<name>]: one key that creates a record in a topic and starts a
+# harness on it with a prompt.  Modal actions (create in the picker, confirm
+# in the close prompt) do not hold their key on the work list.
+QUICK_FIELDS = ("key", "label", "topic", "harness", "title", "type", "assignee", "labels", "prompt")
+MODAL_ACTIONS = ("create", "confirm")
+
+
+def load_quick(keys, registry):
+  """Return ({name: entry} in config order, warnings) for the `[quick.*]`
+  tables; an invalid entry is skipped with one warning.  A file that cannot be
+  read is no entries (load() reports parse errors)."""
+  try:
+    config = tomllib.loads(sessions.config_path().read_text())
+  except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError):
+    return {}, []
+  table, quick, warnings = config.get("quick", {}), {}, []
+  if not isinstance(table, dict):
+    return {}, ["quick: expected [quick.<name>] tables"]
+  taken = {key for action, key in keys.items() if action not in MODAL_ACTIONS}
+  taken |= {entry["key"] for entry in registry.values()}
+  for name, fields in table.items():
+    entry, reason = _quick_entry(name, fields, registry)
+    if not reason and entry["key"] in taken:
+      reason = f'key "{entry["key"]}" is already bound'
+    if reason:
+      warnings.append(f"quick: {name}: {reason}; skipped")
+      continue
+    taken.add(entry["key"])
+    quick[name] = entry
+  return quick, warnings
+
+
+def _quick_entry(name, fields, registry):
+  """(entry, "") for a valid `[quick.<name>]` table, (None, reason) otherwise."""
+  if not isinstance(fields, dict):
+    return None, "expected a table"
+  unknown = [field for field in fields if field not in QUICK_FIELDS]
+  if unknown:
+    return None, f"unknown field {unknown[0]} (fields: {', '.join(QUICK_FIELDS)})"
+  for field in ("key", "topic", "harness"):
+    if field not in fields:
+      return None, f"{field} is required"
+  if not _valid_key(fields["key"]):
+    return None, "key must be one printable non-space ASCII character"
+  harness = registry.get(fields["harness"])
+  if harness is None:
+    return None, f"harness {fields['harness']!r} is not configured"
+  if harness.get("agents"):
+    return None, f"harness {fields['harness']!r} needs an agent choice"
+  label = fields.get("label", name[:1].upper() + name[1:])
+  entry = dict(name=name, key=fields["key"], label=label, topic=fields["topic"],
+               harness=fields["harness"], title=fields.get("title", f"New {label}"),
+               type=fields.get("type", "task"), assignee=fields.get("assignee"),
+               labels=fields.get("labels", []), prompt=fields.get("prompt"))
+  for field in ("label", "topic", "title", "type"):
+    if not isinstance(entry[field], str) or not entry[field].strip():
+      return None, f"{field} must be a non-empty string"
+  if entry["assignee"] is not None and (not isinstance(entry["assignee"], str)
+                                        or not entry["assignee"].strip()):
+    return None, "assignee must be a non-empty string"
+  if not isinstance(entry["labels"], list) or any(
+      not isinstance(item, str) or not item.strip() or "," in item for item in entry["labels"]):
+    return None, "labels must be a list of label strings"
+  prompt = entry["prompt"]
+  if prompt is not None and (not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 4000):
+    return None, "prompt must be non-empty text of at most 4000 characters"
+  return entry, ""
 
 
 def _resolve_keys(table, warnings):
@@ -291,8 +364,8 @@ def _field(field, value):
       return None, "command must be a non-empty list of strings"
     for word in value:
       for token in re.findall(r"\{[^{}]*\}", word):
-        if token not in ("{work_id}", "{agent}"):
-          return None, f"command token {token} is not one of {{work_id}} {{agent}}"
+        if token not in PLACEHOLDERS:
+          return None, f"command token {token} is not one of {' '.join(PLACEHOLDERS)}"
     return tuple(value), ""
   if field == "agents":
     if value != "sr2":
@@ -312,17 +385,39 @@ def _field(field, value):
   return pattern, ""
 
 
+PLACEHOLDERS = ("{work_id}", "{session_id}", "{agent}")
+
+# Dispatch-slot beads carry this label and a fixed ID that many unrelated
+# launches share (gmap-158).
+DISPATCH_SLOT_LABEL = "gmap:pinned"
+
+
+def session_id(record):
+  """gmap-158: the record ID, so an ordinary bead's session resumes; on a
+  dispatch-slot bead the ID plus a per-launch suffix, so each launch gets its
+  own harness session instead of replaying unrelated ones."""
+  work_id = str(record["id"])
+  if DISPATCH_SLOT_LABEL not in record.get("labels", ()):
+    return work_id
+  return f"{work_id}-{time.strftime('%Y%m%dT%H%M%S', time.gmtime())}-{secrets.token_hex(3)}"
+
+
 def argv(harness, record, agent=None):
-  """FR 10: the harness's command with `{work_id}` replaced by the record ID
-  and `{agent}` by the chosen agent in every element.  The record ID lives
+  """FR 10: the harness's command with `{work_id}` replaced by the record ID,
+  `{session_id}` by session_id(record) (one value per launch) and `{agent}` by the chosen agent in every element.  The record ID lives
   under "id", the key sessions.launch and native_command already read.  The
   roster rules and the PATH check belong to sessions.launch, not here, so a
   `{agent}` placeholder with no agent chosen stays an error rather than
   silently launching without one."""
   work_id = str(record["id"])
   words = list(harness["command"])
+  session = None
+  if any("{session_id}" in word for word in words):
+    session = session_id(record)
   for index, word in enumerate(words):
     words[index] = word.replace("{work_id}", work_id)
+    if session is not None:
+      words[index] = words[index].replace("{session_id}", session)
     if "{agent}" in word:
       if agent is None:
         raise ValueError("launch: agent must be supported")

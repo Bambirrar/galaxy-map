@@ -69,7 +69,7 @@ class FrontendLifecycleJourneys(Fixture):
         self.addCleanup(stop)
         return pid, fd, output
 
-    def until(self, check, what, timeout=8):
+    def until(self, check, what, timeout=30):  # gmap-157: slow-CI headroom; macOS suites ran 600-705s vs ubuntu 381s, and j5 hit the old 8s ceiling on "usable sidebar selected".
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             try:
@@ -109,7 +109,7 @@ class FrontendLifecycleJourneys(Fixture):
             text = sessions.tmux("capture-pane", "-p", "-t", pane)
             active = sessions.tmux("list-panes", "-t", "=" + self.frontend,
                                    "-F", "#{pane_id}\t#{pane_active}").splitlines()
-            return rows[0] if ("work-a Current A" in text or "No active work. a shows all" in text) and pane + "\t1" in active else None
+            return rows[0] if ("work-a Current A" in text or "No active work. a: show / open" in text) and pane + "\t1" in active else None
         row = self.until(ready, "usable sidebar selected")
         self.assertEqual(sessions.tmux("show-environment", "-t", "=" + self.frontend, "PYTHONPATH"),
                          "PYTHONPATH=" + str(self.source))

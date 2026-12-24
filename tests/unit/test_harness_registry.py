@@ -71,7 +71,7 @@ class RegistryContents(ConfigCase):
       keys,
       {"down": "j", "up": "k", "refresh": "r", "new": "n", "active": "a",
        "hide": "h", "quit": "q", "help": "?", "confirm": "y", "create": "+",
-       "warmup": "w"},
+       "warmup": "w", "view": "v", "search": "/"},
     )
     self.assertEqual((registry, warnings), ({}, []))
 
@@ -106,7 +106,7 @@ class RegistryContents(ConfigCase):
     self.assertEqual(
       spectre,
       {"name": "spectre", "label": "Spectre", "key": "s",
-       "command": ("sr2-spectre", "--agent", "{agent}", "--session-id", "{work_id}"),
+       "command": ("sr2-spectre", "--agent", "{agent}", "--session-id", "{session_id}"),
        "agents": "sr2"},
     )
     for name in ("claude", "codex", "spectre"):

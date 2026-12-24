@@ -16,6 +16,7 @@ refusal queues nothing) and B9 hide-write part (with a write pending, q shows
 `saving…` and exits after the write completes; no bd process started by the
 sidebar remains).  B5a, B8 and B10 belong to the unit layer.
 """
+from tests.timing import TIMING_SCALE  # noqa: E402
 import fcntl
 import json
 import os
@@ -32,7 +33,7 @@ import warnings
 from tests.fixtures import Fixture
 from gmap import sessions
 
-REDRAW = 0.200  # The background-work frame bound (B1), seconds
+REDRAW = 0.200 * TIMING_SCALE  # The background-work frame bound (B1), seconds
 WRITE = 3  # The spec's slow substitute write, seconds
 DENIED = "hide write denied"
 
@@ -69,8 +70,8 @@ elif "context" in argv:
 elif "wisp" in argv:
     print(json.dumps(dict(wisps=[])))
 elif "list" in argv:
-    label = argv[argv.index("--label") + 1]
-    print(json.dumps([r for r in data["records"] if label in r["labels"]]))
+    label = argv[argv.index("--label") + 1] if "--label" in argv else None  # None: the children read.
+    print(json.dumps([r for r in data["records"] if label is None or label in r["labels"]]))
 else:
     print("unexpected tracker command", file=sys.stderr)
     sys.exit(5)

@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import time
+import unittest
 from pathlib import Path
 
 from tests.fixtures import Fixture
@@ -190,6 +191,54 @@ class SessionScope(Fixture):
         self.assertIn("SR2_SCOPE_UNIT=" + expected_unit, argv)
         self.assertEqual(argv[argv.index("SR2_SCOPE_UNIT=" + expected_unit) + 1], native)
 
+    def test_scope_wrapper_is_the_new_session_command(self):  # gmap-159 AC20-r2
+        with patch("subprocess.run", side_effect=self.spy):  # No briefing argument.
+            session = sessions.start(self.root, self.records[0], self.folder(), "claude",
+                                     warmup=False)
+        self.wait_output(session, "NATIVE")
+        unit = self.fr2_unit("work-a")
+        reserves = [argv for argv in self.tmux_argv if "new-session" in argv]
+        self.assertEqual(len(reserves), 1, self.tmux_argv)
+        self.assertEqual([argv for argv in self.tmux_argv if "respawn-pane" in argv], [])
+        argv = reserves[0]
+        command = argv[:argv.index(";")] if ";" in argv else argv
+        self.assertIn("systemd-run", command, argv)
+        wrapper = command[command.index("systemd-run"):]
+        self.assertEqual(wrapper[:3], ["systemd-run", "--user", "--scope"], argv)
+        self.assertEqual(wrapper[-4:], ["--", "/usr/bin/env", "SR2_SCOPE_UNIT=" + unit,
+                                        str(self.bin / "claude")], argv)
+        self.assertIn("/usr/bin/env", command[:command.index("systemd-run")], argv)
+        # The command tmux ran is the one systemd-run received.
+        self.assertEqual(wrapper[1:], self.fake_calls("systemd-run")[0]["argv"])
+
+    def test_launch_and_probe_reach_the_user_bus_without_a_login_environment(self):
+        # A gmap started by a system service or a web terminal has no
+        # XDG_RUNTIME_DIR / DBUS_SESSION_BUS_ADDRESS, and the pane inherits the
+        # tmux server's environment anyway: both are passed explicitly.
+        self.config_limits()
+        runtime = f"/run/user/{os.getuid()}"
+        for key in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
+            if key in os.environ:
+                self.addCleanup(os.environ.__setitem__, key, os.environ.pop(key))
+        self.wait_output(self.start(), "NATIVE")
+        for call in (self.fake_calls("systemd-run")[0], self.fake_calls("systemctl")[0]):
+            self.assertEqual(call["env"]["XDG_RUNTIME_DIR"], runtime, call["prog"])
+            self.assertEqual(call["env"]["DBUS_SESSION_BUS_ADDRESS"],
+                             f"unix:path={runtime}/bus", call["prog"])
+
+    def test_a_set_user_bus_environment_wins(self):
+        self.config_limits()
+        for key, value in (("XDG_RUNTIME_DIR", "/tmp/rt"),
+                           ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/tmp/rt/custom")):
+            old = os.environ.get(key)
+            os.environ[key] = value
+            self.addCleanup(lambda k=key, o=old: os.environ.pop(k) if o is None
+                            else os.environ.__setitem__(k, o))
+        self.wait_output(self.start(), "NATIVE")
+        env = self.fake_calls("systemd-run")[0]["env"]
+        self.assertEqual((env["XDG_RUNTIME_DIR"], env["DBUS_SESSION_BUS_ADDRESS"]),
+                         ("/tmp/rt", "unix:path=/tmp/rt/custom"))
+
     def test_unit_name_follows_fr2_for_dotted_work_id(self):
         # A real identity for a dotted work ID contains "%2E" (see
         # sessions.identity); FR 2 must escape that to "_2E". Derive the
@@ -246,6 +295,55 @@ class SessionScope(Fixture):
                 self.assertIn(str(self.config_dir / "gmap" / "config.toml"), str(caught.exception))
                 self.assertEqual(self.session_names(), before)
         self.assertIsNone(sessions.inspect(self.root, "work-a"))
+
+    # FR 3/4, direct on scope_limits --------------------------------------
+    # The launch-level test above marks one config; these pin each read
+    # error against sessions.scope_limits() itself, because the old code
+    # treated every OSError as a missing file and defaulted silently.
+    def test_scope_limits_missing_file_uses_defaults(self):
+        # FR 3: only a genuinely absent file may default.
+        (self.config_dir / "gmap" / "config.toml").unlink()
+        self.assertFalse((self.config_dir / "gmap" / "config.toml").exists())
+        self.assertEqual(sessions.scope_limits(), ("6G", "0"))
+
+    def test_scope_limits_valid_file_returns_configured_values(self):
+        self.config_limits("7G", "1G")
+        self.assertEqual(sessions.scope_limits(), ("7G", "1G"))
+
+    def test_scope_limits_directory_at_config_path_raises_naming_path(self):
+        # A directory where config.toml should be: read_text raises
+        # IsADirectoryError (an OSError subclass), which must not be mistaken
+        # for the file being absent.
+        config = self.config_dir / "gmap" / "config.toml"
+        config.unlink()
+        config.mkdir()
+        with self.assertRaises(ValueError) as caught:
+            sessions.scope_limits()
+        self.assertIn(str(config), str(caught.exception))
+
+    @unittest.skipIf(os.geteuid() == 0,
+                     "root reads a mode-000 file, so the unreadable case cannot fail")
+    def test_scope_limits_unreadable_file_raises_naming_path(self):
+        config = self.config_dir / "gmap" / "config.toml"
+        config.chmod(0o000)
+        self.addCleanup(config.chmod, 0o644)
+        with self.assertRaises(ValueError) as caught:
+            sessions.scope_limits()
+        self.assertIn(str(config), str(caught.exception))
+
+    def test_scope_limits_non_table_scope_raises_naming_path(self):
+        # FR 4: a non-table [scope] is an invalid config, not a missing one.
+        # Written raw with the key BEFORE any table header: fixture config()
+        # appends below [harness.claude], which would nest the key there
+        # instead of making the top-level scope value non-table.
+        path = self.config_dir / "gmap" / "config.toml"
+        for text in ('scope = "big"\n\n', "scope = 3\n\n", "scope = true\n\n",
+                     'scope = ["6G"]\n\n'):
+            with self.subTest(config=text):
+                path.write_text(text + "[harness.claude]\n")
+                with self.assertRaises(ValueError) as caught:
+                    sessions.scope_limits()
+                self.assertIn(str(path), str(caught.exception))
 
     # AC 4 ----------------------------------------------------------------
     def test_launch_fails_when_systemd_run_is_not_on_path(self):
@@ -473,10 +571,11 @@ class SessionScope(Fixture):
         with patch("subprocess.run", side_effect=fake_run):
             result = sessions.systemctl("show", "-p", "ActiveState", "--value", "u.scope")
         # Pinned kwargs: check=False (non-zero returncode never raises here),
-        # timeout=10 (the shared timeout).
+        # timeout=10 (the shared timeout), env carrying the user bus.
         self.assertEqual(captured, [(
             ["systemctl", "--user", "show", "-p", "ActiveState", "--value", "u.scope"],
-            dict(capture_output=True, text=True, check=False, timeout=10),
+            dict(env={**os.environ, **sessions.user_bus_env()},
+                 capture_output=True, text=True, check=False, timeout=10),
         )])
         # The fake exits 1 on an unknown subcommand (argv[1:3] is neither
         # stop, reset-failed nor a *.scope show), proving check=False: the
@@ -568,7 +667,9 @@ class SessionScope(Fixture):
                    entry[0][:3] == ["systemctl", "--user", "reset-failed"]]
         self.assertEqual(helpers, [
             (["systemctl", "--user", "stop", unit],
-             dict(capture_output=True, text=True, check=False, timeout=10)),
+             dict(env={**os.environ, **sessions.user_bus_env()},
+                  capture_output=True, text=True, check=False, timeout=10)),
             (["systemctl", "--user", "reset-failed", unit],
-             dict(capture_output=True, text=True, check=False, timeout=10)),
+             dict(env={**os.environ, **sessions.user_bus_env()},
+                  capture_output=True, text=True, check=False, timeout=10)),
         ])

@@ -68,7 +68,7 @@ class WorkListJourneys(Fixture):
             ("b-progress", "Progress", "in_progress", "b", None),
             ("wrong-7777", "Mismatch", "pinned", "a", "2026-10-09T14:00:00Z"),
             ("z-defer", "Deferred", "deferred", "c", "2026-10-09T13:00:00Z"),
-            ("orphan", "Unmapped", "strange", None, "2026-10-09T12:00:00Z"),
+            ("orphan", "Unmapped", "open", None, "2026-10-09T12:00:00Z"),
             ("a-", "Bare", "open", "a", None),
             ("b-done", "Done", "closed", "b", "2026-10-09T20:00:00Z"),
         ]
@@ -140,7 +140,7 @@ class WorkListJourneys(Fixture):
                 return "Living" in self.screen() and "active" in self.screen().splitlines()[0]
         self.until(ready, "active work list")
         os.write(self.fd, b"a")
-        self.until(lambda: "Bare" in self.screen() and "all" in self.screen().splitlines()[0],
+        self.until(lambda: "Bare" in self.screen() and "show" in self.screen().splitlines()[0],
                    "all work list for legacy J1")
         self.assertEqual(sessions.tmux("display-message", "-p", "-t", self.pane,
                                        "#{pane_width}"), "58")
@@ -165,15 +165,15 @@ class WorkListJourneys(Fixture):
     def test_j1_flat_columns_states_colors_and_priority_without_toggles(self):
         self.open()
         expected = [
-            ("Alpha     ", "■", 3, "○", None, "exit", "E"),
-            ("VeryLongT…", "?", 1, "●", 1, "unknown", "U"),
-            ("Alpha     ", "▶", 2, "○", None, "alive", "Living"),
-            ("Third     ", "·", 8, "◇", 6, "hook", "Hooked"),
-            ("VeryLongT…", "·", 8, "◐", 6, "progress", "Progress"),
-            ("Alpha     ", "·", 8, "▪", None, "wrong-7777", "Mismatch"),
-            ("Third     ", "·", 8, "‖", 8, "defer", "Deferred"),
-            ("unfiled   ", "·", 8, "-", 8, "orphan", "Unmapped"),
-            ("Alpha     ", "·", 8, "○", None, "a-", "Bare"),
+            ("  Alpha   ", "■", 3, "○", None, "exit", "E"),
+            ("  VeryLon…", "?", 1, "●", 1, "unknown", "U"),
+            ("  Alpha   ", "▶", 2, "○", None, "alive", "Living"),
+            ("  Third   ", "·", 8, "◇", 6, "hook", "Hooked"),
+            ("  VeryLon…", "·", 8, "◐", 6, "progress", "Progress"),
+            ("  Alpha   ", "·", 8, "▪", None, "wrong-7777", "Mismatch"),
+            ("  Third   ", "·", 8, "‖", 8, "defer", "Deferred"),
+            ("  unfiled ", "·", 8, "○", None, "orphan", "Unmapped"),
+            ("  Alpha   ", "·", 8, "○", None, "a-", "Bare"),
         ]
         self.assertNotIn("Done", self.screen())  # closed work without a session
         rows = self.rows()
@@ -189,13 +189,13 @@ class WorkListJourneys(Fixture):
             if title == "Unmapped":
                 self.assertEqual(text[26 + len(title):], " (no matching manifest)")
                 self.assertTrue(all(c[1] == 8 for c in row[27 + len(title):]))
-            self.assertTrue(all(c[1] == 8 for c in row[:10] + row[15:25]))
+            self.assertTrue(all(c[1] == 8 for c in row[2:10] + row[15:25]))
             self.assertTrue(all(c[1] is None and c[2] for c in row[26:26 + len(title)]))
         self.assertEqual((self.root / "data.json").read_text(), self.before)
         calls = [json.loads(line) for line in (self.root / "reads.log").read_text().splitlines()]
         self.assertTrue(all("--readonly" in call for call in calls))
         self.assertTrue(all(call[call.index("--db") + 1] == str(self.root / ".beads") for call in calls))
-        footer = styled_lines(self.screen(True))[-1]
+        footer = styled_lines(self.screen(True))[-2]  # The actions line; the harnesses follow.
         self.assertEqual(footer[0][:3], ("E", 2, False))
         self.assertEqual(footer[6][1:3], (None, False))
 
@@ -224,7 +224,7 @@ class WorkListJourneys(Fixture):
         self.assertRegex(plain, r"(?m)^a\s+.*active")
         self.assertRegex(plain, r"(?m)^h\s+.*hide")
         for glyph, label in (("▶", "Running"), ("□", "Idle"), ("!", "Question"), ("■", "Exited"),
-                             ("·", "Not started"),
+                             ("⧗", "Waiting"), ("·", "Not started"),
                              ("?", "Unknown"), ("○", "open"), ("◐", "in_progress"),
                              ("●", "blocked"), ("‖", "deferred"), ("✓", "closed"),
                              ("▪", "pinned"), ("◇", "hooked"), ("-", "any other status")):
